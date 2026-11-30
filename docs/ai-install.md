@@ -24,8 +24,9 @@
 - **RUN** (choose one):
   - **Recommended (`uv`)**:
     ```bash
-    uv tool install <path-or-git-url>
+    uv tool install git+https://github.com/lbt81957/trio-mcp.git
     ```
+    (Or `uv tool install <local-path>` if installing from a local clone.)
   - **Local venv fallback (inside `trio-mcp` directory)**:
     - Windows PowerShell: `python -m venv .venv; .\.venv\Scripts\pip.exe install -e .`
     - macOS / Linux: `python3 -m venv .venv && ./.venv/bin/pip install -e .`

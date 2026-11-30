@@ -82,8 +82,9 @@ def trio_ask(
 ) -> str:
     """Ask a peer for read-only advice, design input, or technical verification.
 
-    Waits for the peer and returns its response and conv_id. Use trio_reply to continue.
-    For edits or long-running coding tasks, use trio_dispatch. Pass an absolute repo_path.
+    Role routing: strategist -> agy/Gemini (empty dir, zero codebase bias); architect -> claude;
+    reviewer -> codex. Waits for the peer and returns its response and conv_id; use trio_reply
+    to continue. For edits or coding tasks, use trio_dispatch. Pass an absolute repo_path.
     """
     store = _get_store(repo_path)
     out = ask_peer(
@@ -154,8 +155,9 @@ def trio_dispatch(
 ) -> str:
     """Delegate coding and testing to a worker in an isolated Git worktree.
 
-    By default, returns a conv_id and worktree path once the worker launches. Poll trio_status
-    with that conv_id. Set background=False only for short tasks that fit your host's tool timeout.
+    Default role="coder" routes to Codex (`codex` in a `workspace-write` sandbox on branch
+    `trio/<id>`). Returns a conv_id and worktree path once launched; poll trio_status with that
+    conv_id. Set background=False only for short tasks that fit your host's tool timeout.
     Use trio_ask for read-only advice. Pass an absolute repo_path.
     """
     store = _get_store(repo_path)
@@ -198,11 +200,11 @@ def trio_review(
     to: Optional[Harness] = None,
     effort: Optional[str] = None,
 ) -> str:
-    """Get an independent code review of repository changes or a worker's worktree diff.
+    """Get an independent zero-context code review of repository changes or a worker's worktree diff.
 
-    Waits for a PASS or REVISE verdict. Address concrete findings and use the same target_conv_id
-    when reviewing the next revision. Use trio_status to check an unfinished worker.
-    Pass an absolute repo_path and use trio_dispatch for edits.
+    Default role="reviewer" routes to Codex at `high` effort and returns PASS or REVISE. Address
+    concrete findings and pass the same target_conv_id for the next round. Use trio_status to
+    check an unfinished worker. Pass an absolute repo_path and use trio_dispatch for edits.
     """
     store = _get_store(repo_path)
     out = review_diff(

@@ -6,10 +6,10 @@
 
 ## 一句话让 AI 帮你装
 
-把下面这段发给你的 **Claude Code / Antigravity / Codex**（把尖括号替换成你的实际仓库地址或本地路径）：
+把下面这段发给你的 **Claude Code / Antigravity / Codex**（或将地址换成你的本地克隆路径）：
 
 ```text
-请阅读 <trio-mcp 仓库地址或本地路径>/docs/ai-install.md，严格按 Step 0 到 Step 9 为我安装、注册并自检 trio-mcp，最后按 Step 9 模板汇报结果。
+请阅读 https://github.com/lbt81957/trio-mcp/blob/main/docs/ai-install.md，严格按 Step 0 到 Step 9 为我安装、注册并自检 trio-mcp，最后按 Step 9 模板汇报结果。
 ```
 
 ## 三分钟手动上手
@@ -17,7 +17,7 @@
 1. **前置**：Python >= 3.11、`git`，以及至少两个已登录的官方 CLI（`claude`、`codex`、`agy`）。
 2. **安装**：
    ```bash
-   uv tool install <trio-mcp 本地路径或仓库地址>
+   uv tool install git+https://github.com/lbt81957/trio-mcp.git
    ```
    <details>
    <summary>不用 uv？用本地虚拟环境安装</summary>
@@ -72,6 +72,18 @@ model = "<agy models 列出的模型名>"
 ```
 
 用 `trio_roles` 或 `trio roles` 可随时查看当前仓库生效后的实际配置。
+
+## 更省心的口头指挥（可选）
+
+如果不想每次口头指定角色，可以把下面这段写入项目的 `CLAUDE.md` / `AGENTS.md` / `GEMINI.md`（或用户级全局规则），之后只需说「你当主控，让 codex 写、gemini 提建议」：
+
+```markdown
+## Trio 三端协作约定
+- 架构设计与审美把关：调用 `trio_ask(role="architect", repo_path="<当前仓库绝对路径>")`（默认 `claude`）
+- 零代码偏置的策略/命名/文案：调用 `trio_ask(role="strategist", repo_path="<当前仓库绝对路径>")`（默认 `agy`/Gemini 空目录；背景需贴进 prompt）
+- 隔离写代码与跑测试：调用 `trio_dispatch(role="coder", repo_path="<当前仓库绝对路径>")`（默认 `codex` 独立 worktree），用 `trio_status` 收结果
+- 独立代码审查：调用 `trio_review(repo_path="<当前仓库绝对路径>", target_conv_id="...")`（默认 `codex` `high` 零上下文；连续 2 次 `REVISE` 交回人拍板）
+```
 
 ## 安全模型（直白版）
 
