@@ -1,0 +1,373 @@
+"""Typer CLI for trio-mcp."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Optional
+
+import typer
+from rich.console import Console
+from rich.markup import escape
+from rich.table import Table
+
+from trio_mcp import __version__
+from trio_mcp.adapters import AgyAdapter, ClaudeAdapter, CodexAdapter
+from trio_mcp.adapters.process import resolve_cli_command
+from trio_mcp.mcp_server import run_mcp_server
+from trio_mcp.relay import (
+    ask_peer,
+    cleanup_worktree,
+    dispatch_peer,
+    get_worktree_diff,
+    reply_peer,
+    review_diff,
+)
+from trio_mcp.store import TrioStore
+
+app = typer.Typer(
+    help="trio-mcp: Lightweight three-harness MCP bridge (Claude Code, Codex, Antigravity).",
+    no_args_is_help=True,
+)
+console = Console()
+
+
+def _resolve_trio_executable() -> str:
+    found = shutil.which("trio")
+    if found:
+        return str(Path(found).resolve())
+    candidate = Path(sys.executable).parent / ("trio.exe" if os.name == "nt" else "trio")
+    if candidate.exists():
+        return str(candidate.resolve())
+    return str(Path(sys.executable).resolve())
+
+
+@app.command()
+def version() -> None:
+    """Show trio-mcp version."""
+    console.print(f"trio-mcp {__version__}")
+
+
+@app.command()
+def doctor() -> None:
+    """Check Git and the three official AI CLIs (claude, codex, agy)."""
+    git_path = shutil.which("git")
+    git_ver = ""
+    if git_path:
+        p = subprocess.run([git_path, "--version"], capture_output=True, text=True, check=False)
+        git_ver = p.stdout.strip()
+
+    table = Table(title="trio-mcp Environment Doctor")
+    table.add_column("Tool", style="bold")
+    table.add_column("Status")
+    table.add_column("Version")
+    table.add_column("Auth / Detail")
+    table.add_row("git", "OK" if git_path else "MISSING", git_ver or "-", git_path or "")
+
+    for adapter in (ClaudeAdapter(), CodexAdapter(), AgyAdapter()):
+        h = adapter.health_check()
+        status = "OK" if (h.installed and h.authenticated) else ("NO_AUTH" if h.installed else "MISSING")
+        table.add_row(h.name, status, h.version or "-", escape(h.auth_detail))
+
+    console.print(table)
+
+
+@app.command()
+def ask(
+    prompt: str = typer.Argument(..., help="Prompt to send to a peer harness."),
+    role: Optional[str] = typer.Option("strategist", "--role", help="Preset role: strategist|architect|reviewer|coder"),
+    to: Optional[str] = typer.Option(None, "--to", help="Explicit harness override: agy|codex|claude"),
+    repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
+    effort: Optional[str] = typer.Option(None, "--effort", help="Reasoning effort override."),
+    model: Optional[str] = typer.Option(None, "--model", help="Optional model override."),
+    clean: Optional[bool] = typer.Option(None, "--clean/--no-clean", help="Isolate cwd in an empty dir (zero codebase bias)."),
+    json_out: bool = typer.Option(False, "--json", help="Print JSON output."),
+) -> None:
+    """Ask another harness in read-only mode and print a resumable conv_id."""
+    store = TrioStore(repo)
+    store.init_workspace()
+    out = ask_peer(
+        store,
+        prompt=prompt,
+        to=to,
+        role=role,
+        effort=effort,
+        model=model,
+        clean_context=clean,
+    )
+    if json_out:
+        console.print(out.model_dump_json(indent=2))
+        raise typer.Exit(0 if (out.turn and out.turn.ok) else 1)
+
+    c = out.conversation
+    t = out.turn
+    console.print(
+        f"[bold]conv_id:[/bold] {c.conv_id}  [bold]harness:[/bold] {c.harness}  "
+        f"[bold]role:[/bold] {c.role or '-'}  [bold]clean_context:[/bold] {c.clean_context}  "
+        f"[bold]session:[/bold] {c.remote_session_id or '-'}"
+    )
+    if t and t.ok:
+        console.print(escape(t.response_text))
+    else:
+        console.print(f"[red]Error:[/red] {escape((t.raw_error if t else c.error) or 'unknown error')}")
+        raise typer.Exit(1)
+
+
+@app.command()
+def reply(
+    conv_id: str = typer.Argument(..., help="Conversation or worker ID (conv_* / wrk_*)."),
+    message: str = typer.Argument(..., help="Follow-up prompt."),
+    repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
+    effort: Optional[str] = typer.Option(None, "--effort", help="Reasoning effort override."),
+    model: Optional[str] = typer.Option(None, "--model", help="Optional model override."),
+    json_out: bool = typer.Option(False, "--json", help="Print JSON output."),
+) -> None:
+    """Continue a lossless multi-turn ask or dispatch conversation."""
+    store = TrioStore(repo)
+    out = reply_peer(store, conv_id=conv_id, message=message, effort=effort, model=model)
+    if json_out:
+        console.print(out.model_dump_json(indent=2))
+        raise typer.Exit(0 if (out.turn and out.turn.ok) else 1)
+
+    c = out.conversation
+    t = out.turn
+    console.print(f"[bold]conv_id:[/bold] {c.conv_id} (turn {c.turn_count}, harness={c.harness})")
+    if t and t.ok:
+        console.print(escape(t.response_text))
+        if out.diff_stat:
+            console.print(f"\n[bold]Worktree diff stat:[/bold]\n{escape(out.diff_stat)}")
+    else:
+        console.print(f"[red]Error:[/red] {escape((t.raw_error if t else c.error) or 'unknown error')}")
+        raise typer.Exit(1)
+
+
+@app.command()
+def dispatch(
+    prompt: str = typer.Argument(..., help="Task prompt for isolated worker."),
+    role: Optional[str] = typer.Option("coder", "--role", help="Preset role (default: coder -> codex)."),
+    to: Optional[str] = typer.Option(None, "--to", help="Target harness override."),
+    repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
+    worktree: bool = typer.Option(True, "--worktree/--no-worktree", help="Isolate edits in a git worktree."),
+    effort: Optional[str] = typer.Option(None, "--effort", help="Reasoning effort override."),
+    model: Optional[str] = typer.Option(None, "--model", help="Optional model override."),
+    bg: bool = typer.Option(False, "--bg", help="Run detached in background and return wrk_id immediately."),
+    allow_unsandboxed_write: bool = typer.Option(
+        False, "--allow-unsandboxed-write", help="Allow write dispatch to non-Codex harnesses on native Windows."
+    ),
+    json_out: bool = typer.Option(False, "--json", help="Print JSON output."),
+) -> None:
+    """Dispatch coding/testing to an isolated git worktree."""
+    store = TrioStore(repo)
+    store.init_workspace()
+    out = dispatch_peer(
+        store,
+        prompt=prompt,
+        to=to,
+        role=role,
+        use_worktree=worktree,
+        effort=effort,
+        model=model,
+        background=bg,
+        allow_unsandboxed_write=allow_unsandboxed_write,
+    )
+    if json_out:
+        console.print(out.model_dump_json(indent=2))
+        ok = (out.turn.ok if out.turn else out.conversation.status == "running")
+        raise typer.Exit(0 if ok else 1)
+
+    c = out.conversation
+    console.print(
+        f"[bold]conv_id:[/bold] {c.conv_id}  [bold]harness:[/bold] {c.harness}  "
+        f"[bold]status:[/bold] {c.status}  [bold]worktree:[/bold] {escape(c.worktree_path or '-')}"
+    )
+    if bg:
+        console.print(f"Spawned background worker (pid={c.pid}). Inspect with: trio status {c.conv_id} --repo {repo}")
+        return
+    t = out.turn
+    if t and t.ok:
+        console.print(escape(t.response_text))
+        if out.diff_stat:
+            console.print(f"\n[bold]Worktree diff stat:[/bold]\n{escape(out.diff_stat)}")
+    else:
+        console.print(f"[red]Error:[/red] {escape((t.raw_error if t else c.error) or 'unknown error')}")
+        raise typer.Exit(1)
+
+
+@app.command()
+def review(
+    repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
+    target: Optional[str] = typer.Option(None, "--target", help="Optional worker conv_id whose worktree diff to review."),
+    focus: Optional[str] = typer.Option(None, "--focus", help="Optional review focus."),
+    role: Optional[str] = typer.Option("reviewer", "--role", help="Reviewer preset (default: reviewer -> codex high)."),
+    to: Optional[str] = typer.Option(None, "--to", help="Harness override."),
+    effort: Optional[str] = typer.Option(None, "--effort", help="Effort override."),
+    json_out: bool = typer.Option(False, "--json", help="Print JSON output."),
+) -> None:
+    """Run zero-context independent code review on current repo or worker diff."""
+    store = TrioStore(repo)
+    store.init_workspace()
+    out = review_diff(
+        store,
+        to=to,
+        role=role,
+        target_conv_id=target,
+        focus=focus,
+        effort=effort,
+    )
+    if json_out:
+        console.print(out.model_dump_json(indent=2))
+        raise typer.Exit(0 if (out.verdict == "PASS") else 1)
+
+    console.print(f"[bold]Verdict:[/bold] {out.verdict}  [bold]harness:[/bold] {out.conversation.harness}  [bold]revise_count:[/bold] {out.revise_count}")
+    if out.escalation_advisory:
+        console.print(f"[yellow]{escape(out.escalation_advisory)}[/yellow]")
+    console.print(escape(out.conversation.last_response))
+
+
+@app.command()
+def status(
+    conv_id: Optional[str] = typer.Argument(None, help="Optional conv_id/wrk_id to inspect in full."),
+    repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
+    limit: int = typer.Option(15, "--limit", help="Max rows when listing."),
+) -> None:
+    """Show one conversation/job in detail or list recent relay records."""
+    store = TrioStore(repo)
+    store.init_workspace()
+    if conv_id:
+        conv = store.get_conversation(conv_id)
+        console.print(conv.model_dump_json(indent=2))
+        return
+
+    rows = store.list_conversations(limit=limit)
+    table = Table(title="trio-mcp Conversations")
+    table.add_column("ID", style="bold")
+    table.add_column("Mode")
+    table.add_column("Role")
+    table.add_column("Harness")
+    table.add_column("Turns")
+    table.add_column("Status")
+    table.add_column("Summary")
+    for c in rows:
+        table.add_row(
+            c.conv_id,
+            c.mode,
+            c.role or "-",
+            c.harness,
+            str(c.turn_count),
+            c.status,
+            escape(c.last_summary[:80]),
+        )
+    console.print(table)
+
+
+@app.command()
+def diff(
+    conv_id: str = typer.Argument(..., help="Worker conv_id (wrk_*)."),
+    repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
+) -> None:
+    """Show current git diff inside a worker's isolated worktree."""
+    store = TrioStore(repo)
+    conv, stat, excerpt = get_worktree_diff(store, conv_id)
+    console.print(f"[bold]conv_id:[/bold] {conv.conv_id}  [bold]branch:[/bold] {conv.branch_name or '-'}")
+    console.print(escape(stat or "(clean)"))
+    if excerpt:
+        console.print(escape(excerpt))
+
+
+@app.command()
+def cleanup(
+    conv_id: str = typer.Argument(..., help="Worker conv_id (wrk_*) to clean up."),
+    repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
+    keep_branch: bool = typer.Option(False, "--keep-branch", help="Keep the trio/<conv_id> git branch."),
+) -> None:
+    """Remove a temporary worker git worktree and branch."""
+    store = TrioStore(repo)
+    res = cleanup_worktree(store, conv_id, delete_branch=not keep_branch)
+    console.print_json(data=res)
+
+
+@app.command()
+def mcp() -> None:
+    """Start the trio-mcp stdio MCP server."""
+    run_mcp_server()
+
+
+@app.command("setup-mcp")
+def setup_mcp(
+    target: str = typer.Option("all", "--target", help="Target harness: all|antigravity|claude|codex"),
+    apply: bool = typer.Option(False, "--apply", help="Apply configuration instead of dry-run print."),
+    name: str = typer.Option("trio", "--name", help="MCP server key name."),
+) -> None:
+    """Print or apply stdio MCP registration for Antigravity, Claude Code, and Codex."""
+    exe = _resolve_trio_executable()
+    args = ["mcp"]
+    if exe.lower().endswith("python.exe") or Path(exe).name.startswith("python"):
+        args = ["-m", "trio_mcp.cli", "mcp"]
+
+    t_norm = target.strip().lower()
+    targets = ["antigravity", "claude", "codex"] if t_norm == "all" else [t_norm]
+    valid = {"antigravity", "claude", "codex"}
+    for t in targets:
+        if t not in valid:
+            raise typer.BadParameter(f"Unknown target '{t}'. Choose from all, antigravity, claude, codex.")
+
+    if not apply:
+        console.print(f"[bold]Executable:[/bold] {exe} {' '.join(args)}")
+        if "antigravity" in targets:
+            ag_path = Path.home() / ".gemini" / "config" / "mcp_config.json"
+            snippet = {"mcpServers": {name: {"command": exe, "args": args}}}
+            console.print(f"\n[bold]Antigravity ({ag_path}):[/bold]\n{json.dumps(snippet, indent=2)}")
+        if "claude" in targets:
+            console.print(f"\n[bold]Claude Code:[/bold]\nclaude mcp add -s user {name} -- {exe} {' '.join(args)}")
+        if "codex" in targets:
+            console.print(f"\n[bold]Codex:[/bold]\ncodex mcp add {name} -- {exe} {' '.join(args)}")
+        console.print("\nRun again with [bold]--apply[/bold] to register automatically.")
+        return
+
+    if "antigravity" in targets:
+        ag_path = Path.home() / ".gemini" / "config" / "mcp_config.json"
+        ag_path.parent.mkdir(parents=True, exist_ok=True)
+        existing: dict = {}
+        if ag_path.exists() and ag_path.read_text(encoding="utf-8").strip():
+            existing = json.loads(ag_path.read_text(encoding="utf-8"))
+        servers = existing.setdefault("mcpServers", {})
+        servers[name] = {"command": exe, "args": args}
+        ag_path.write_text(json.dumps(existing, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        console.print(f"[green]OK[/green] Antigravity updated: {ag_path}")
+
+    if "claude" in targets:
+        # Remove old entry first if re-registering idempotently
+        rm_argv, _ = resolve_cli_command("claude", ["mcp", "remove", "-s", "user", name])
+        if rm_argv:
+            subprocess.run(rm_argv, capture_output=True, text=True, check=False)
+        add_argv, _ = resolve_cli_command("claude", ["mcp", "add", "-s", "user", name, "--", exe, *args])
+        if not add_argv:
+            console.print("[red]FAILED[/red] claude binary not found in PATH")
+        else:
+            p = subprocess.run(add_argv, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+            if p.returncode == 0:
+                console.print(f"[green]OK[/green] Claude Code registered '{name}' (scope=user)")
+            else:
+                console.print(f"[red]FAILED[/red] Claude Code: {escape((p.stderr or p.stdout).strip())}")
+
+    if "codex" in targets:
+        rm_argv, _ = resolve_cli_command("codex", ["mcp", "remove", name])
+        if rm_argv:
+            subprocess.run(rm_argv, capture_output=True, text=True, check=False)
+        add_argv, _ = resolve_cli_command("codex", ["mcp", "add", name, "--", exe, *args])
+        if not add_argv:
+            console.print("[red]FAILED[/red] codex binary not found in PATH")
+        else:
+            p = subprocess.run(add_argv, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+            if p.returncode == 0:
+                console.print(f"[green]OK[/green] Codex registered '{name}'")
+            else:
+                console.print(f"[red]FAILED[/red] Codex: {escape((p.stderr or p.stdout).strip())}")
+
+
+if __name__ == "__main__":
+    app()

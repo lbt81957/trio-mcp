@@ -1,0 +1,150 @@
+"""Google Antigravity CLI (`agy`) adapter for zero-bias consultation and multi-turn relay."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from pathlib import Path
+
+from trio_mcp.adapters.base import AdapterHealth, TurnResult
+from trio_mcp.adapters.process import run_cli_subprocess
+
+
+def _find_agy_binary() -> str | None:
+    found = shutil.which("agy") or shutil.which("agy.exe")
+    if found:
+        return found
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        candidate = Path(local_app) / "agy" / "bin" / "agy.exe"
+        if candidate.exists():
+            return str(candidate)
+    return None
+
+
+class AgyAdapter:
+    name = "agy"
+
+    def health_check(self) -> AdapterHealth:
+        bin_path = _find_agy_binary()
+        if not bin_path:
+            return AdapterHealth(name=self.name, installed=False, auth_detail="agy binary not found")
+
+        ver_res = run_cli_subprocess(argv=[bin_path, "--version"], cwd=Path.cwd(), timeout_sec=15)
+        version = ver_res.stdout.strip().splitlines()[0] if ver_res.stdout.strip() else None
+
+        models_res = run_cli_subprocess(argv=[bin_path, "models"], cwd=Path.cwd(), timeout_sec=25)
+        authenticated = models_res.returncode == 0 and "gemini" in models_res.stdout.lower()
+        model_count = len([line for line in models_res.stdout.splitlines() if "\t" in line])
+        auth_detail = (
+            f"authenticated ({model_count} models available)"
+            if authenticated
+            else (models_res.stderr or models_res.stdout).strip()[:200]
+        )
+
+        return AdapterHealth(
+            name=self.name,
+            installed=True,
+            binary_path=bin_path,
+            version=version,
+            authenticated=authenticated,
+            auth_detail=auth_detail,
+        )
+
+    def run_turn(
+        self,
+        *,
+        prompt: str,
+        cwd: Path,
+        sandbox: str = "read-only",
+        session_id: str | None = None,
+        model: str | None = None,
+        effort: str | None = "medium",
+        logs_dir: Path,
+        run_id: str,
+        timeout_sec: int = 300,
+    ) -> TurnResult:
+        """Run or resume an Antigravity CLI turn without entering plan artifact mode."""
+        bin_path = _find_agy_binary()
+        if not bin_path:
+            return TurnResult(
+                adapter_name=self.name,
+                ok=False,
+                raw_error="agy binary not found",
+            )
+
+        effective_prompt = prompt
+        if len(prompt) > 6000:
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            spill_path = logs_dir / f"{run_id}.prompt.txt"
+            spill_path.write_text(prompt, encoding="utf-8")
+            effective_prompt = f"Read and follow the full instructions in {spill_path}."
+
+        args = [
+            bin_path,
+            f"-p={effective_prompt}",
+            "--output-format",
+            "json",
+        ]
+        if sandbox == "read-only":
+            args.append("--sandbox")
+        if effort:
+            args.extend(["--effort", effort])
+        if model:
+            args.extend(["--model", model])
+        if session_id:
+            args.extend(["--resume", session_id])
+
+        res = run_cli_subprocess(
+            argv=args,
+            cwd=cwd,
+            timeout_sec=timeout_sec,
+            logs_dir=logs_dir,
+            run_id=run_id,
+        )
+
+        if res.returncode != 0:
+            return TurnResult(
+                adapter_name=self.name,
+                ok=False,
+                model=model,
+                session_id=session_id,
+                raw_error=f"agy exited {res.returncode}: {(res.stderr or res.stdout)[:500]}",
+                duration_sec=res.duration_sec,
+                stdout_log=str(res.stdout_log) if res.stdout_log else None,
+                stderr_log=str(res.stderr_log) if res.stderr_log else None,
+            )
+
+        try:
+            payload = json.loads(res.stdout)
+        except json.JSONDecodeError as exc:
+            return TurnResult(
+                adapter_name=self.name,
+                ok=False,
+                model=model,
+                session_id=session_id,
+                raw_error=f"Failed to parse agy JSON output: {exc}",
+                duration_sec=res.duration_sec,
+                stdout_log=str(res.stdout_log) if res.stdout_log else None,
+                stderr_log=str(res.stderr_log) if res.stderr_log else None,
+            )
+
+        conv_id = payload.get("conversation_id") or session_id
+        response_text = str(payload.get("response", "")).strip()
+        status = str(payload.get("status", ""))
+        usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+        ok = status.upper() == "SUCCESS" or bool(response_text)
+
+        return TurnResult(
+            adapter_name=self.name,
+            ok=ok,
+            model=model,
+            session_id=conv_id,
+            response_text=response_text,
+            raw_error=None if status.upper() == "SUCCESS" else f"agy status={status}",
+            duration_sec=res.duration_sec,
+            stdout_log=str(res.stdout_log) if res.stdout_log else None,
+            stderr_log=str(res.stderr_log) if res.stderr_log else None,
+            usage=usage,
+        )
