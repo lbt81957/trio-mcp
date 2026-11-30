@@ -18,6 +18,7 @@ from rich.table import Table
 from trio_mcp import __version__
 from trio_mcp.adapters import AgyAdapter, ClaudeAdapter, CodexAdapter
 from trio_mcp.adapters.process import resolve_cli_command
+from trio_mcp.config import load_roles
 from trio_mcp.relay import (
     ask_peer,
     cleanup_worktree,
@@ -50,6 +51,35 @@ def _resolve_trio_executable() -> str:
 def version() -> None:
     """Show trio-mcp version."""
     console.print(f"trio-mcp {__version__}")
+
+
+@app.command()
+def roles(
+    repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
+    json_out: bool = typer.Option(False, "--json", help="Print JSON output."),
+) -> None:
+    """Show active role presets after merging user and repo TOML overrides."""
+    active = load_roles(repo.resolve())
+    if json_out:
+        typer.echo(json.dumps({k: v.model_dump() for k, v in active.items()}, indent=2))
+        return
+    table = Table(title="trio-mcp Active Roles")
+    table.add_column("Role", style="bold")
+    table.add_column("Harness")
+    table.add_column("Effort")
+    table.add_column("Clean Ctx")
+    table.add_column("Worktree")
+    table.add_column("Timeout")
+    for name, cfg in active.items():
+        table.add_row(
+            name,
+            cfg.harness,
+            cfg.effort or "-",
+            str(cfg.clean_context),
+            str(cfg.use_worktree),
+            f"{cfg.timeout_sec}s",
+        )
+    console.print(table)
 
 
 @app.command()
@@ -109,7 +139,7 @@ def ask(
         clean_context=clean,
     )
     if json_out:
-        console.print(out.model_dump_json(indent=2))
+        typer.echo(out.model_dump_json(indent=2))
         raise typer.Exit(0 if (out.turn and out.turn.ok) else 1)
 
     c = out.conversation
@@ -139,7 +169,7 @@ def reply(
     store = TrioStore(repo)
     out = reply_peer(store, conv_id=conv_id, message=message, effort=effort, model=model)
     if json_out:
-        console.print(out.model_dump_json(indent=2))
+        typer.echo(out.model_dump_json(indent=2))
         raise typer.Exit(0 if (out.turn and out.turn.ok) else 1)
 
     c = out.conversation
@@ -184,7 +214,7 @@ def dispatch(
         allow_unsandboxed_write=allow_unsandboxed_write,
     )
     if json_out:
-        console.print(out.model_dump_json(indent=2))
+        typer.echo(out.model_dump_json(indent=2))
         ok = (out.turn.ok if out.turn else out.conversation.status in {"running", "active"})
         raise typer.Exit(0 if ok else 1)
 
@@ -231,7 +261,7 @@ def review(
         effort=effort,
     )
     if json_out:
-        console.print(out.model_dump_json(indent=2))
+        typer.echo(out.model_dump_json(indent=2))
         raise typer.Exit(0 if (out.verdict == "PASS") else 1)
 
     console.print(f"[bold]Verdict:[/bold] {out.verdict}  [bold]harness:[/bold] {out.conversation.harness}  [bold]revise_count:[/bold] {out.revise_count}")

@@ -566,7 +566,9 @@ def cleanup_worktree(
         if branch_exists and branch_ref:
             refs.append(branch_ref)
         base_ref = conv.base_sha or "HEAD"
-        ahead_commits = int(_git(store.repo_root, "rev-list", "--count", *refs, "--not", base_ref).stdout) if refs else 0
+        main_head = _git(store.repo_root, "rev-parse", "--verify", "HEAD", check=False).stdout.strip()
+        not_refs = [ref for ref in (base_ref, main_head) if ref]
+        ahead_commits = int(_git(store.repo_root, "rev-list", "--count", *refs, "--not", *not_refs).stdout) if refs else 0
         if dirty_files or ahead_commits:
             return {
                 "conv_id": conv_id,
