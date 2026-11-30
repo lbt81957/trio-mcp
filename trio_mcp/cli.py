@@ -18,12 +18,12 @@ from rich.table import Table
 from trio_mcp import __version__
 from trio_mcp.adapters import AgyAdapter, ClaudeAdapter, CodexAdapter
 from trio_mcp.adapters.process import resolve_cli_command
-from trio_mcp.mcp_server import run_mcp_server
 from trio_mcp.relay import (
     ask_peer,
     cleanup_worktree,
     dispatch_peer,
     get_worktree_diff,
+    refresh_worker_status,
     reply_peer,
     review_diff,
 )
@@ -53,7 +53,7 @@ def version() -> None:
 
 
 @app.command()
-def doctor() -> None:
+def doctor(json_out: bool = typer.Option(False, "--json", help="Print JSON output.")) -> None:
     """Check Git and the three official AI CLIs (claude, codex, agy)."""
     git_path = shutil.which("git")
     git_ver = ""
@@ -61,19 +61,28 @@ def doctor() -> None:
         p = subprocess.run([git_path, "--version"], capture_output=True, text=True, check=False)
         git_ver = p.stdout.strip()
 
-    table = Table(title="trio-mcp Environment Doctor")
-    table.add_column("Tool", style="bold")
-    table.add_column("Status")
-    table.add_column("Version")
-    table.add_column("Auth / Detail")
-    table.add_row("git", "OK" if git_path else "MISSING", git_ver or "-", git_path or "")
-
+    tools = {"git": {"status": "OK" if git_path else "MISSING", "version": git_ver, "detail": git_path or ""}}
+    healthy_harnesses = 0
     for adapter in (ClaudeAdapter(), CodexAdapter(), AgyAdapter()):
         h = adapter.health_check()
-        status = "OK" if (h.installed and h.authenticated) else ("NO_AUTH" if h.installed else "MISSING")
-        table.add_row(h.name, status, h.version or "-", escape(h.auth_detail))
+        tool_status = "OK" if (h.installed and h.authenticated) else ("NO_AUTH" if h.installed else "MISSING")
+        healthy_harnesses += tool_status == "OK"
+        tools[h.name] = {"status": tool_status, "version": h.version, "detail": h.auth_detail}
 
-    console.print(table)
+    ok = bool(git_path) and healthy_harnesses >= 2
+    if json_out:
+        typer.echo(json.dumps({"ok": ok, "tools": tools}, indent=2))
+    else:
+        table = Table(title="trio-mcp Environment Doctor")
+        table.add_column("Tool", style="bold")
+        table.add_column("Status")
+        table.add_column("Version")
+        table.add_column("Auth / Detail")
+        for name, tool in tools.items():
+            table.add_row(name, tool["status"], escape(tool["version"] or "-"), escape(tool["detail"]))
+        console.print(table)
+    if not ok:
+        raise typer.Exit(1)
 
 
 @app.command()
@@ -176,7 +185,7 @@ def dispatch(
     )
     if json_out:
         console.print(out.model_dump_json(indent=2))
-        ok = (out.turn.ok if out.turn else out.conversation.status == "running")
+        ok = (out.turn.ok if out.turn else out.conversation.status in {"running", "active"})
         raise typer.Exit(0 if ok else 1)
 
     c = out.conversation
@@ -185,6 +194,9 @@ def dispatch(
         f"[bold]status:[/bold] {c.status}  [bold]worktree:[/bold] {escape(c.worktree_path or '-')}"
     )
     if bg:
+        if c.status == "failed":
+            console.print(f"[red]Error:[/red] {escape(c.error or 'unknown error')}")
+            raise typer.Exit(1)
         console.print(f"Spawned background worker (pid={c.pid}). Inspect with: trio status {c.conv_id} --repo {repo}")
         return
     t = out.turn
@@ -238,8 +250,8 @@ def status(
     store = TrioStore(repo)
     store.init_workspace()
     if conv_id:
-        conv = store.get_conversation(conv_id)
-        console.print(conv.model_dump_json(indent=2))
+        conv = refresh_worker_status(store, store.get_conversation(conv_id))
+        typer.echo(conv.model_dump_json(indent=2))
         return
 
     rows = store.list_conversations(limit=limit)
@@ -251,7 +263,8 @@ def status(
     table.add_column("Turns")
     table.add_column("Status")
     table.add_column("Summary")
-    for c in rows:
+    for conv in rows:
+        c = refresh_worker_status(store, conv)
         table.add_row(
             c.conv_id,
             c.mode,
@@ -283,16 +296,21 @@ def cleanup(
     conv_id: str = typer.Argument(..., help="Worker conv_id (wrk_*) to clean up."),
     repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
     keep_branch: bool = typer.Option(False, "--keep-branch", help="Keep the trio/<conv_id> git branch."),
+    force: bool = typer.Option(False, "--force", help="Remove the worktree even if it has local changes or commits."),
 ) -> None:
     """Remove a temporary worker git worktree and branch."""
     store = TrioStore(repo)
-    res = cleanup_worktree(store, conv_id, delete_branch=not keep_branch)
+    res = cleanup_worktree(store, conv_id, delete_branch=not keep_branch, force=force)
     console.print_json(data=res)
+    if not res["cleaned"]:
+        raise typer.Exit(1)
 
 
 @app.command()
 def mcp() -> None:
     """Start the trio-mcp stdio MCP server."""
+    from trio_mcp.mcp_server import run_mcp_server
+
     run_mcp_server()
 
 

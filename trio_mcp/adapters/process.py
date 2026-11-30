@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
-STRIPPED_ENV_KEYS = {"CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"}
-STRIPPED_ENV_PREFIXES = ("ANTIGRAVITY_", "CLAUDE_CODE_")
+STRIPPED_ENV_KEYS = {
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_SSE_PORT",
+    "CLAUDE_CODE_PARENT_PID",
+}
 
 
 @dataclass
@@ -27,7 +34,7 @@ def build_clean_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
     """Return a clean child env stripping nested host agent variables and enforcing UTF-8."""
     env: dict[str, str] = {}
     for k, v in os.environ.items():
-        if k in STRIPPED_ENV_KEYS or any(k.startswith(p) for p in STRIPPED_ENV_PREFIXES):
+        if k in STRIPPED_ENV_KEYS or k.startswith("ANTIGRAVITY_"):
             continue
         env[k] = v
     env["PYTHONIOENCODING"] = "utf-8"
@@ -79,10 +86,28 @@ def resolve_cli_command(binary_name: str, args: list[str]) -> tuple[list[str], s
     return [found, *args], found
 
 
+def _terminate_process_group(proc: subprocess.Popen) -> None:
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=5,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                check=False,
+            )
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    if proc.poll() is None:
+        proc.kill()
+
+
 def run_cli_subprocess(
     *,
     argv: list[str],
-    cwd: Path,
+    cwd: Path | None = None,
     stdin_text: str | None = None,
     timeout_sec: int = 300,
     logs_dir: Path | None = None,
@@ -90,36 +115,50 @@ def run_cli_subprocess(
     extra_env: dict[str, str] | None = None,
 ) -> ProcessResult:
     """Run a CLI subprocess with stdin prompt passing and separated stdout/stderr logs."""
-    env = build_clean_env(extra_env)
     start = time.monotonic()
-    try:
-        proc = subprocess.run(
-            argv,
-            cwd=str(cwd),
-            input=stdin_text.encode("utf-8") if stdin_text is not None else None,
-            env=env,
-            capture_output=True,
-            timeout=timeout_sec,
-            check=False,
-        )
-        duration = time.monotonic() - start
-        stdout = proc.stdout.decode("utf-8", errors="replace")
-        stderr = proc.stderr.decode("utf-8", errors="replace")
-        rc = proc.returncode
-    except subprocess.TimeoutExpired as exc:
-        duration = time.monotonic() - start
-        stdout = (
-            (exc.stdout or b"").decode("utf-8", errors="replace")
-            if isinstance(exc.stdout, bytes)
-            else (exc.stdout or "")
-        )
-        stderr_raw = (
-            (exc.stderr or b"").decode("utf-8", errors="replace")
-            if isinstance(exc.stderr, bytes)
-            else (exc.stderr or "")
-        )
-        stderr = f"{stderr_raw}\n[trio-mcp] Process timed out after {timeout_sec}s".strip()
-        rc = -1
+    rc, stdout, stderr = -1, "", ""
+    if cwd is None or not Path(cwd).is_dir():
+        stderr = f"[trio-mcp] Working directory does not exist or is not a directory: {cwd}"
+    else:
+        # File-backed streams let us collect output even if a descendant keeps its handles open.
+        with (
+            tempfile.TemporaryFile() as stdin_file,
+            tempfile.TemporaryFile() as stdout_file,
+            tempfile.TemporaryFile() as stderr_file,
+        ):
+            if stdin_text is not None:
+                stdin_file.write(stdin_text.encode("utf-8"))
+                stdin_file.seek(0)
+            try:
+                proc = subprocess.Popen(
+                    argv,
+                    cwd=str(cwd),
+                    stdin=stdin_file,
+                    stdout=stdout_file,
+                    stderr=stderr_file,
+                    env=build_clean_env(extra_env),
+                    start_new_session=os.name != "nt",
+                )
+            except OSError as exc:
+                stderr = f"[trio-mcp] Could not start {argv[0]} in {cwd}: {exc}"
+            else:
+                try:
+                    rc = proc.wait(timeout=timeout_sec)
+                except subprocess.TimeoutExpired:
+                    _terminate_process_group(proc)
+                    stderr = f"[trio-mcp] Process timed out after {timeout_sec}s"
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        stderr += " and did not exit after termination"
+
+            stdout_file.seek(0)
+            stdout = stdout_file.read().decode("utf-8", errors="replace")
+            stderr_file.seek(0)
+            child_stderr = stderr_file.read().decode("utf-8", errors="replace")
+            if child_stderr:
+                stderr = f"{child_stderr.rstrip()}\n{stderr}" if stderr else child_stderr
+    duration = time.monotonic() - start
 
     stdout_log_path: Path | None = None
     stderr_log_path: Path | None = None

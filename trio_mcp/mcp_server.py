@@ -3,45 +3,87 @@
 from __future__ import annotations
 
 import json
+from functools import wraps
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from mcp.server.mcpserver import MCPServer
 
+from trio_mcp.config import load_roles
 from trio_mcp.relay import (
     ask_peer,
     cleanup_worktree,
     dispatch_peer,
+    refresh_worker_status,
     reply_peer,
     review_diff,
 )
 from trio_mcp.store import TrioStore
 
 mcp = MCPServer("trio-mcp")
+Role = Literal["strategist", "architect", "reviewer", "coder"]
+Harness = Literal["claude", "codex", "agy"]
+
+_ERRORS = {
+    ValueError: ("invalid_argument", "Check the arguments, repository path, and role configuration."),
+    KeyError: ("not_found", "Use trio_status with the same repo_path to find a valid conversation ID."),
+    PermissionError: ("permission_denied", "Check repository access. For Windows write tasks, use Codex."),
+    RuntimeError: ("operation_failed", "Check the error and repository state. For a worker, use trio_status."),
+}
+
+
+def _handle_tool_errors(tool):
+    @wraps(tool)
+    def wrapped(*args, **kwargs):
+        try:
+            return tool(*args, **kwargs)
+        except tuple(_ERRORS) as exc:
+            code, hint = next(details for kind, details in _ERRORS.items() if isinstance(exc, kind))
+            error = str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc)
+            return json.dumps({"ok": False, "error_code": code, "error": error, "hint": hint}, ensure_ascii=False)
+
+    return wrapped
+
+
+def _repo_root(repo_path: str) -> Path:
+    root = Path(repo_path).resolve()
+    if not root.is_dir():
+        raise ValueError(f"Repository directory does not exist: {root}")
+    return root
 
 
 def _get_store(repo_path: str) -> TrioStore:
-    store = TrioStore(Path(repo_path))
+    store = TrioStore(_repo_root(repo_path))
     store.init_workspace()
     return store
 
 
 @mcp.tool()
+@_handle_tool_errors
+def trio_roles(repo_path: str = ".") -> str:
+    """List active role presets after merging user and repository TOML overrides.
+
+    This is a quick configuration lookup. Use trio_status for conversations.
+    Pass an absolute repo_path, then select a preset for trio_ask, trio_dispatch or trio_review.
+    """
+    roles = load_roles(_repo_root(repo_path))
+    return json.dumps({"roles": {name: cfg.model_dump() for name, cfg in roles.items()}}, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+@_handle_tool_errors
 def trio_ask(
     prompt: str,
-    role: str = "strategist",
-    to: Optional[str] = None,
+    role: Role = "strategist",
+    to: Optional[Harness] = None,
     repo_path: str = ".",
     effort: Optional[str] = None,
     clean_context: Optional[bool] = None,
 ) -> str:
-    """Consult a peer AI harness read-only and return a resumable conv_id.
+    """Ask a peer for read-only advice, design input, or technical verification.
 
-    Role routing defaults:
-    - role="strategist" -> agy (Gemini, empty scratch dir by default for zero codebase bias on strategy/copy/brainstorming)
-    - role="architect" -> claude (framework design, UX/aesthetics, cross-file critique)
-    - role="reviewer" -> codex (high-effort read-only technical verification)
-    Or pass explicit `to` ("agy" | "codex" | "claude").
+    Waits for the peer and returns its response and conv_id. Use trio_reply to continue.
+    For edits or long-running coding tasks, use trio_dispatch. Pass an absolute repo_path.
     """
     store = _get_store(repo_path)
     out = ask_peer(
@@ -69,13 +111,18 @@ def trio_ask(
 
 
 @mcp.tool()
+@_handle_tool_errors
 def trio_reply(
     conv_id: str,
     message: str,
     repo_path: str = ".",
     effort: Optional[str] = None,
 ) -> str:
-    """Continue a lossless multi-turn conversation or isolated worker follow-up by conv_id."""
+    """Continue an existing peer session by conv_id and wait for its response.
+
+    For a running worker, poll trio_status until it finishes. Use trio_ask or trio_dispatch
+    for a new session. Pass the same absolute repo_path used to start the session.
+    """
     store = _get_store(repo_path)
     out = reply_peer(store, conv_id=conv_id, message=message, effort=effort)
     return json.dumps(
@@ -95,18 +142,21 @@ def trio_reply(
 
 
 @mcp.tool()
+@_handle_tool_errors
 def trio_dispatch(
     prompt: str,
-    role: str = "coder",
-    to: Optional[str] = None,
+    role: Role = "coder",
+    to: Optional[Harness] = None,
     repo_path: str = ".",
     worktree: bool = True,
     effort: Optional[str] = None,
-    background: bool = False,
+    background: bool = True,
 ) -> str:
-    """Delegate heavy coding/testing to an isolated git worktree (defaults to Codex xhigh + Windows write sandbox).
+    """Delegate coding and testing to a worker in an isolated Git worktree.
 
-    Set background=True for long tasks (>3 min) to return a wrk_id immediately, then poll via trio_status(conv_id=wrk_id).
+    By default, returns a conv_id and worktree path once the worker launches. Poll trio_status
+    with that conv_id. Set background=False only for short tasks that fit your host's tool timeout.
+    Use trio_ask for read-only advice. Pass an absolute repo_path.
     """
     store = _get_store(repo_path)
     out = dispatch_peer(
@@ -127,7 +177,7 @@ def trio_dispatch(
             "pid": out.conversation.pid,
             "worktree_path": out.conversation.worktree_path,
             "branch_name": out.conversation.branch_name,
-            "ok": (out.turn.ok if out.turn else out.conversation.status == "running"),
+            "ok": (out.turn.ok if out.turn else out.conversation.status in {"running", "active"}),
             "response": out.turn.response_text if out.turn else "",
             "diff_stat": out.diff_stat,
             "diff_excerpt": out.diff_excerpt,
@@ -139,17 +189,20 @@ def trio_dispatch(
 
 
 @mcp.tool()
+@_handle_tool_errors
 def trio_review(
     repo_path: str = ".",
     target_conv_id: Optional[str] = None,
     focus: Optional[str] = None,
-    role: str = "reviewer",
-    to: Optional[str] = None,
+    role: Role = "reviewer",
+    to: Optional[Harness] = None,
     effort: Optional[str] = None,
 ) -> str:
-    """Run an independent, zero-context read-only code review over repo HEAD diff or a worker conv_id's diff.
+    """Get an independent code review of repository changes or a worker's worktree diff.
 
-    Defaults to Codex at `high` effort (calibrated for concrete bugs/regressions). Returns PASS or REVISE and warns at >=2 REVISE rounds.
+    Waits for a PASS or REVISE verdict. Address concrete findings and use the same target_conv_id
+    when reviewing the next revision. Use trio_status to check an unfinished worker.
+    Pass an absolute repo_path and use trio_dispatch for edits.
     """
     store = _get_store(repo_path)
     out = review_diff(
@@ -178,29 +231,44 @@ def trio_review(
 
 
 @mcp.tool()
+@_handle_tool_errors
 def trio_status(
     conv_id: Optional[str] = None,
     repo_path: str = ".",
     limit: int = 15,
 ) -> str:
-    """Inspect a specific conversation/background job (full response + diff) or list recent relay records."""
+    """Check worker progress or retrieve a conversation's response and diff by conv_id.
+
+    This is a quick lookup. Omit conv_id to list recent summaries. Poll while a worker is
+    running and use trio_reply for follow-up once a session is ready. Pass an absolute repo_path.
+    """
     store = _get_store(repo_path)
     if conv_id:
-        conv = store.get_conversation(conv_id)
+        conv = refresh_worker_status(store, store.get_conversation(conv_id))
         return conv.model_dump_json(indent=2)
-    convs = [c.model_dump() for c in store.list_conversations(limit=limit)]
+    convs = [
+        refresh_worker_status(store, conv).model_dump(exclude={"last_response", "diff_stat", "diff_excerpt"})
+        for conv in store.list_conversations(limit=limit)
+    ]
     return json.dumps({"conversations": convs}, ensure_ascii=False, indent=2)
 
 
 @mcp.tool()
+@_handle_tool_errors
 def trio_cleanup(
     conv_id: str,
     repo_path: str = ".",
     delete_branch: bool = True,
+    force: bool = False,
 ) -> str:
-    """Remove a temporary dispatch git worktree (and optionally its branch) after merging or discarding."""
+    """Remove a finished worker's Git worktree and optionally its branch.
+
+    Returns whether cleanup succeeded and reports dirty files or commits ahead of the
+    dispatch base. Preserve any changes you need before passing force=True. Use trio_status
+    for a running worker. Pass the original absolute repo_path.
+    """
     store = _get_store(repo_path)
-    res = cleanup_worktree(store, conv_id, delete_branch=delete_branch)
+    res = cleanup_worktree(store, conv_id, delete_branch=delete_branch, force=force)
     return json.dumps(res, ensure_ascii=False, indent=2)
 
 

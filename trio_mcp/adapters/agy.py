@@ -74,19 +74,7 @@ class AgyAdapter:
                 raw_error="agy binary not found",
             )
 
-        effective_prompt = prompt
-        if len(prompt) > 6000:
-            logs_dir.mkdir(parents=True, exist_ok=True)
-            spill_path = logs_dir / f"{run_id}.prompt.txt"
-            spill_path.write_text(prompt, encoding="utf-8")
-            effective_prompt = f"Read and follow the full instructions in {spill_path}."
-
-        args = [
-            bin_path,
-            f"-p={effective_prompt}",
-            "--output-format",
-            "json",
-        ]
+        args = ["--output-format", "json"]
         if sandbox == "read-only":
             args.append("--sandbox")
         if effort:
@@ -96,13 +84,37 @@ class AgyAdapter:
         if session_id:
             args.extend(["--resume", session_id])
 
-        res = run_cli_subprocess(
-            argv=args,
-            cwd=cwd,
-            timeout_sec=timeout_sec,
-            logs_dir=logs_dir,
-            run_id=run_id,
-        )
+        local_spill = None
+        try:
+            effective_prompt = prompt
+            if len(prompt) > 6000 and cwd.is_dir():
+                scratch_root = logs_dir.resolve().parent / "scratch_ctx"
+                if (cwd / ".git").exists() and not cwd.resolve().is_relative_to(scratch_root):
+                    logs_dir.mkdir(parents=True, exist_ok=True)
+                    spill_path = logs_dir / f"{run_id}.prompt.txt"
+                    spill_path.write_text(prompt, encoding="utf-8")
+                else:
+                    spill_path = cwd / ".trio_prompt.txt"
+                    try:
+                        spill_file = spill_path.open("x", encoding="utf-8")
+                    except FileExistsError:
+                        spill_path = cwd / f".trio_prompt_{run_id}.txt"
+                        spill_file = spill_path.open("x", encoding="utf-8")
+                    local_spill = spill_path
+                    with spill_file:
+                        spill_file.write(prompt)
+                effective_prompt = f'Read and follow the full instructions in "{spill_path.resolve()}".'
+
+            res = run_cli_subprocess(
+                argv=[bin_path, f"-p={effective_prompt}", *args],
+                cwd=cwd,
+                timeout_sec=timeout_sec,
+                logs_dir=logs_dir,
+                run_id=run_id,
+            )
+        finally:
+            if local_spill is not None:
+                local_spill.unlink(missing_ok=True)
 
         if res.returncode != 0:
             return TurnResult(
