@@ -6,8 +6,13 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, computed_field
+
+
+IN_PROGRESS = {"queued", "running"}
+ConversationStatus = Literal["queued", "running", "done", "failed", "timeout"]
 
 
 def utc_now_iso() -> str:
@@ -29,15 +34,32 @@ class ConversationRecord(BaseModel):
     base_sha: str | None = None
     clean_context: bool = False
     turn_count: int = 1
-    status: str = "active"  # running | active | failed | cleaned
+    status: ConversationStatus = "done"
+    cleaned: bool = False
     pid: int | None = None
+    run_id: str | None = None
+    original_prompt: str | None = Field(default=None, exclude=True, repr=False)
+    review_key: str | None = Field(default=None, exclude=True)
+    retry_of: str | None = None
+    allow_unsandboxed_write: bool = Field(default=False, exclude=True)
     last_summary: str = ""
     last_response: str = ""
     diff_stat: str = ""
     diff_excerpt: str = ""
     error: str | None = None
+    verdict: str | None = None
+    revise_count: int = 0
+    escalation_advisory: str | None = None
     created_at: str
     updated_at: str
+
+    @computed_field
+    @property
+    def resumable(self) -> bool:
+        return bool(
+            self.remote_session_id and not self.cleaned
+            and self.status not in IN_PROGRESS and Path(self.cwd).is_dir()
+        )
 
 
 class TrioStore:
@@ -50,6 +72,8 @@ class TrioStore:
         self.logs_dir = self.trio_dir / "logs"
         self.worktrees_dir = self.trio_dir / "worktrees"
         self.scratch_ctx_dir = self.trio_dir / "scratch_ctx"
+        self.responses_dir = self.trio_dir / "responses"
+        self.tmp_dir = self.trio_dir / "tmp"
         self._initialized = False
 
     def _connect(self) -> sqlite3.Connection:
@@ -88,13 +112,17 @@ class TrioStore:
                     base_sha TEXT,
                     clean_context INTEGER NOT NULL DEFAULT 0,
                     turn_count INTEGER NOT NULL DEFAULT 1,
-                    status TEXT NOT NULL DEFAULT 'active',
+                    status TEXT NOT NULL DEFAULT 'done',
                     pid INTEGER,
+                    run_id TEXT,
                     last_summary TEXT NOT NULL DEFAULT '',
                     last_response TEXT NOT NULL DEFAULT '',
                     diff_stat TEXT NOT NULL DEFAULT '',
                     diff_excerpt TEXT NOT NULL DEFAULT '',
                     error TEXT,
+                    verdict TEXT,
+                    revise_count INTEGER NOT NULL DEFAULT 0,
+                    escalation_advisory TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -108,7 +136,12 @@ class TrioStore:
             )
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(conversations)")}
             for name, kind in (
-                ("effort", "TEXT"), ("model", "TEXT"), ("timeout_sec", "INTEGER"), ("base_sha", "TEXT")
+                ("effort", "TEXT"), ("model", "TEXT"), ("timeout_sec", "INTEGER"), ("base_sha", "TEXT"),
+                ("run_id", "TEXT"), ("verdict", "TEXT"), ("revise_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("escalation_advisory", "TEXT"),
+                ("original_prompt", "TEXT"), ("review_key", "TEXT"), ("retry_of", "TEXT"),
+                ("cleaned", "INTEGER NOT NULL DEFAULT 0"),
+                ("allow_unsandboxed_write", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 if name not in columns:
                     conn.execute(f"ALTER TABLE conversations ADD COLUMN {name} {kind}")
@@ -123,18 +156,19 @@ class TrioStore:
         if not self._initialized:
             self.init_workspace()
 
-    def save_conversation(self, conv: ConversationRecord) -> None:
+    def save_conversation(self, conv: ConversationRecord, *, start_reply: bool = False) -> None:
         self._ensure_initialized()
         with closing(self._connect()) as conn, conn:
-            conn.execute(
+            result = conn.execute(
                 """
                 INSERT INTO conversations (
                     conv_id, harness, role, mode, remote_session_id, cwd,
                     worktree_path, branch_name, effort, model, timeout_sec, base_sha,
                     clean_context, turn_count,
-                    status, pid, last_summary, last_response, diff_stat,
-                    diff_excerpt, error, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    status, pid, run_id, last_summary, last_response, diff_stat,
+                    diff_excerpt, error, verdict, revise_count, escalation_advisory, created_at, updated_at,
+                    original_prompt, review_key, retry_of, cleaned, allow_unsandboxed_write
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(conv_id) DO UPDATE SET
                     harness=excluded.harness,
                     role=excluded.role,
@@ -150,13 +184,25 @@ class TrioStore:
                     clean_context=excluded.clean_context,
                     turn_count=excluded.turn_count,
                     status=excluded.status,
-                    pid=COALESCE(excluded.pid, conversations.pid),
+                    pid=CASE WHEN excluded.run_id IS NOT conversations.run_id THEN excluded.pid
+                        ELSE COALESCE(excluded.pid, conversations.pid) END,
+                    run_id=excluded.run_id,
                     last_summary=excluded.last_summary,
                     last_response=excluded.last_response,
                     diff_stat=excluded.diff_stat,
                     diff_excerpt=excluded.diff_excerpt,
                     error=excluded.error,
-                    updated_at=excluded.updated_at
+                    verdict=excluded.verdict,
+                    revise_count=excluded.revise_count,
+                    escalation_advisory=excluded.escalation_advisory,
+                    updated_at=excluded.updated_at,
+                    original_prompt=excluded.original_prompt,
+                    review_key=excluded.review_key,
+                    retry_of=excluded.retry_of,
+                    cleaned=excluded.cleaned,
+                    allow_unsandboxed_write=excluded.allow_unsandboxed_write
+                WHERE NOT ? OR (conversations.status NOT IN ('queued', 'running', 'cleaned')
+                    AND NOT conversations.cleaned AND conversations.turn_count = excluded.turn_count)
                 """,
                 (
                     conv.conv_id,
@@ -175,18 +221,33 @@ class TrioStore:
                     conv.turn_count,
                     conv.status,
                     conv.pid,
+                    conv.run_id,
                     conv.last_summary,
                     conv.last_response,
                     conv.diff_stat,
                     conv.diff_excerpt,
                     conv.error,
+                    conv.verdict,
+                    conv.revise_count,
+                    conv.escalation_advisory,
                     conv.created_at,
                     conv.updated_at,
+                    conv.original_prompt,
+                    conv.review_key,
+                    conv.retry_of,
+                    conv.cleaned,
+                    conv.allow_unsandboxed_write,
+                    start_reply,
                 ),
             )
+            if result.rowcount == 0:
+                raise RuntimeError(f"Conversation {conv.conv_id} changed before the reply could start; check status first.")
 
     @staticmethod
     def _row_to_record(row: sqlite3.Row) -> ConversationRecord:
+        status = {"active": "done", "cleaned": "done"}.get(row["status"], row["status"])
+        if status == "failed" and "[trio-mcp] Process timed out after " in (row["error"] or ""):
+            status = "timeout"
         return ConversationRecord(
             conv_id=row["conv_id"],
             harness=row["harness"],
@@ -202,13 +263,22 @@ class TrioStore:
             base_sha=row["base_sha"],
             clean_context=bool(row["clean_context"]),
             turn_count=row["turn_count"],
-            status=row["status"],
+            status=status,
+            cleaned=bool(row["cleaned"]) or row["status"] == "cleaned",
             pid=row["pid"],
+            run_id=row["run_id"],
+            original_prompt=row["original_prompt"],
+            review_key=row["review_key"],
+            retry_of=row["retry_of"],
+            allow_unsandboxed_write=bool(row["allow_unsandboxed_write"]),
             last_summary=row["last_summary"],
             last_response=row["last_response"],
             diff_stat=row["diff_stat"],
             diff_excerpt=row["diff_excerpt"],
             error=row["error"],
+            verdict=row["verdict"],
+            revise_count=row["revise_count"],
+            escalation_advisory=row["escalation_advisory"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
@@ -233,21 +303,45 @@ class TrioStore:
             ).fetchall()
         return [self._row_to_record(r) for r in rows]
 
-    def set_worker_pid(self, conv_id: str, pid: int) -> None:
+    def active_runs_at(self, cwd: str) -> list[ConversationRecord]:
         self._ensure_initialized()
-        with closing(self._connect()) as conn, conn:
-            conn.execute("UPDATE conversations SET pid = ? WHERE conv_id = ?", (pid, conv_id))
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT * FROM conversations WHERE cwd = ? AND status IN ('queued', 'running')",
+                (cwd,),
+            ).fetchall()
+        return [self._row_to_record(row) for row in rows]
 
-    def fail_running_worker(self, conv_id: str, pid: int | None, error: str) -> None:
+    def set_worker_pid(self, conv_id: str, run_id: str, pid: int) -> None:
         self._ensure_initialized()
         with closing(self._connect()) as conn, conn:
-            conn.execute(
+            conn.execute("UPDATE conversations SET pid = ? WHERE conv_id = ? AND run_id = ?", (pid, conv_id, run_id))
+
+    def fail_running_worker(self, conv_id: str, pid: int | None, error: str) -> bool:
+        self._ensure_initialized()
+        with closing(self._connect()) as conn, conn:
+            result = conn.execute(
                 """
-                UPDATE conversations SET status = 'failed', error = ?, last_summary = ?, updated_at = ?
-                WHERE conv_id = ? AND status = 'running' AND pid IS ?
+                UPDATE conversations SET status = 'failed', error = ?, last_summary = ?, updated_at = ?,
+                    verdict = CASE WHEN mode = 'review' THEN 'UNKNOWN' ELSE verdict END
+                WHERE conv_id = ? AND status IN ('queued', 'running') AND pid IS ?
                 """,
                 (error, error[:300], utc_now_iso(), conv_id, pid),
             )
+            return result.rowcount == 1
+
+    def response_path(self, conv_id: str) -> Path:
+        return self.responses_dir / f"{conv_id}.md"
+
+    def write_response(self, conv: ConversationRecord, *, backfill: bool = False) -> None:
+        path = self.response_path(conv.conv_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with path.open("xb" if backfill else "wb") as response_file:
+                response_file.write(conv.last_response.encode("utf-8"))
+        except FileExistsError:
+            if not backfill:
+                raise
 
     def record_review_outcome(self, review_key: str, verdict: str) -> int:
         """Increment revise_count on REVISE, reset on PASS, and return current revise_count."""

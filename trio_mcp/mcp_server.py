@@ -14,11 +14,14 @@ from trio_mcp.relay import (
     ask_peer,
     cleanup_worktree,
     dispatch_peer,
+    read_log_tail,
     refresh_worker_status,
     reply_peer,
+    retry_peer,
     review_diff,
+    wait_for_conversation,
 )
-from trio_mcp.store import TrioStore
+from trio_mcp.store import IN_PROGRESS, TrioStore
 
 mcp = MCPServer("trio-mcp")
 Role = Literal["strategist", "architect", "reviewer", "coder"]
@@ -27,7 +30,7 @@ Harness = Literal["claude", "codex", "agy"]
 _ERRORS = {
     ValueError: ("invalid_argument", "Check the arguments, repository path, and role configuration."),
     KeyError: ("not_found", "Use trio_status with the same repo_path to find a valid conversation ID."),
-    PermissionError: ("permission_denied", "Check repository access. For Windows write tasks, use Codex."),
+    PermissionError: ("permission_denied", "Check repository access and the harness's Windows write permissions."),
     RuntimeError: ("operation_failed", "Check the error and repository state. For a worker, use trio_status."),
 }
 
@@ -58,6 +61,17 @@ def _get_store(repo_path: str) -> TrioStore:
     return store
 
 
+def _execution_fields(out) -> dict:
+    conv = out.conversation
+    return {
+        "status": conv.status,
+        "resumable": conv.resumable,
+        "ok": conv.status in IN_PROGRESS or conv.status == "done",
+        "response": conv.last_response if conv.status not in IN_PROGRESS else "",
+        "error": conv.error,
+    }
+
+
 @mcp.tool()
 @_handle_tool_errors
 def trio_roles(repo_path: str = ".") -> str:
@@ -79,12 +93,14 @@ def trio_ask(
     repo_path: str = ".",
     effort: Optional[str] = None,
     clean_context: Optional[bool] = None,
+    background: bool = False,
+    timeout_sec: Optional[int] = None,
 ) -> str:
     """Ask a peer for read-only advice, design input, or technical verification.
 
     Role routing: strategist -> agy/Gemini (empty dir, zero codebase bias); architect -> claude;
-    reviewer -> codex. Waits for the peer and returns its response and conv_id; use trio_reply
-    to continue. For edits or coding tasks, use trio_dispatch. Pass an absolute repo_path.
+    reviewer -> codex. Set background=True to get a conv_id immediately and check trio_status
+    for the response. Use trio_reply to continue. Pass an absolute repo_path.
     """
     store = _get_store(repo_path)
     out = ask_peer(
@@ -94,6 +110,8 @@ def trio_ask(
         role=role,
         effort=effort,
         clean_context=clean_context,
+        background=background,
+        timeout_sec=timeout_sec,
     )
     return json.dumps(
         {
@@ -102,9 +120,8 @@ def trio_ask(
             "role": out.conversation.role,
             "clean_context": out.conversation.clean_context,
             "remote_session_id": out.conversation.remote_session_id,
-            "ok": out.turn.ok if out.turn else False,
-            "response": out.turn.response_text if out.turn else "",
-            "error": out.turn.raw_error if out.turn else out.conversation.error,
+            **_execution_fields(out),
+            **({"pid": out.conversation.pid} if background else {}),
         },
         ensure_ascii=False,
         indent=2,
@@ -118,24 +135,27 @@ def trio_reply(
     message: str,
     repo_path: str = ".",
     effort: Optional[str] = None,
+    background: bool = False,
+    timeout_sec: Optional[int] = None,
 ) -> str:
-    """Continue an existing peer session by conv_id and wait for its response.
+    """Continue an existing peer session by conv_id.
 
-    For a running worker, poll trio_status until it finishes. Use trio_ask or trio_dispatch
-    for a new session. Pass the same absolute repo_path used to start the session.
+    Set background=True to return immediately and check trio_status for the response.
+    Pass the same absolute repo_path used to start the session.
     """
     store = _get_store(repo_path)
-    out = reply_peer(store, conv_id=conv_id, message=message, effort=effort)
+    out = reply_peer(
+        store, conv_id=conv_id, message=message, effort=effort, background=background, timeout_sec=timeout_sec
+    )
     return json.dumps(
         {
             "conv_id": out.conversation.conv_id,
             "harness": out.conversation.harness,
             "turn_count": out.conversation.turn_count,
-            "ok": out.turn.ok if out.turn else False,
-            "response": out.turn.response_text if out.turn else "",
+            **_execution_fields(out),
+            **({"pid": out.conversation.pid} if background else {}),
             "diff_stat": out.diff_stat,
             "diff_excerpt": out.diff_excerpt,
-            "error": out.turn.raw_error if out.turn else out.conversation.error,
         },
         ensure_ascii=False,
         indent=2,
@@ -152,13 +172,16 @@ def trio_dispatch(
     worktree: bool = True,
     effort: Optional[str] = None,
     background: bool = True,
+    timeout_sec: Optional[int] = None,
+    allow_unsandboxed_write: bool = False,
 ) -> str:
     """Delegate coding and testing to a worker in an isolated Git worktree.
 
     Default role="coder" routes to Codex (`codex` in a `workspace-write` sandbox on branch
     `trio/<id>`). Returns a conv_id and worktree path once launched; poll trio_status with that
     conv_id. Set background=False only for short tasks that fit your host's tool timeout.
-    Use trio_ask for read-only advice. Pass an absolute repo_path.
+    Use trio_ask for read-only advice. On native Windows, allow_unsandboxed_write opts into
+    dispatch without an OS write sandbox for non-Codex harnesses. Pass an absolute repo_path.
     """
     store = _get_store(repo_path)
     out = dispatch_peer(
@@ -169,21 +192,20 @@ def trio_dispatch(
         use_worktree=worktree,
         effort=effort,
         background=background,
+        timeout_sec=timeout_sec,
+        allow_unsandboxed_write=allow_unsandboxed_write,
     )
     return json.dumps(
         {
             "conv_id": out.conversation.conv_id,
             "harness": out.conversation.harness,
             "role": out.conversation.role,
-            "status": out.conversation.status,
             "pid": out.conversation.pid,
             "worktree_path": out.conversation.worktree_path,
             "branch_name": out.conversation.branch_name,
-            "ok": (out.turn.ok if out.turn else out.conversation.status in {"running", "active"}),
-            "response": out.turn.response_text if out.turn else "",
+            **_execution_fields(out),
             "diff_stat": out.diff_stat,
             "diff_excerpt": out.diff_excerpt,
-            "error": out.turn.raw_error if out.turn else out.conversation.error,
         },
         ensure_ascii=False,
         indent=2,
@@ -199,12 +221,14 @@ def trio_review(
     role: Role = "reviewer",
     to: Optional[Harness] = None,
     effort: Optional[str] = None,
+    background: bool = False,
+    timeout_sec: Optional[int] = None,
 ) -> str:
     """Get an independent zero-context code review of repository changes or a worker's worktree diff.
 
-    Default role="reviewer" routes to Codex at `high` effort and returns PASS or REVISE. Address
-    concrete findings and pass the same target_conv_id for the next round. Use trio_status to
-    check an unfinished worker. Pass an absolute repo_path and use trio_dispatch for edits.
+    Default role="reviewer" routes to Codex at `high` effort. The verdict is PASS, REVISE, or UNKNOWN. Address
+    concrete findings and pass the same target_conv_id for the next round. Set background=True
+    to check the verdict via trio_status. Pass an absolute repo_path.
     """
     store = _get_store(repo_path)
     out = review_diff(
@@ -214,18 +238,45 @@ def trio_review(
         target_conv_id=target_conv_id,
         focus=focus,
         effort=effort,
+        background=background,
+        timeout_sec=timeout_sec,
     )
     return json.dumps(
         {
             "conv_id": out.conversation.conv_id,
             "harness": out.conversation.harness,
-            "verdict": out.verdict,
-            "revise_count": out.revise_count,
-            "escalation_advisory": out.escalation_advisory,
-            "ok": out.turn.ok if out.turn else (out.verdict == "PASS"),
-            "response": out.conversation.last_response,
+            **_execution_fields(out),
+            **({"pid": out.conversation.pid} if background else {}),
+            "verdict": out.conversation.verdict,
+            "revise_count": out.conversation.revise_count,
+            "escalation_advisory": out.conversation.escalation_advisory,
             "diff_stat": out.diff_stat,
-            "error": out.conversation.error,
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+@mcp.tool()
+@_handle_tool_errors
+def trio_retry(
+    conv_id: str,
+    timeout_sec: Optional[int] = None,
+    background: bool = True,
+    repo_path: str = ".",
+) -> str:
+    """Replay a failed or timed-out conversation's original prompt in a fresh session.
+
+    Reuses its role, harness and working directory. Returns a new conv_id linked by retry_of.
+    Pass the same absolute repo_path used to start the original conversation.
+    """
+    out = retry_peer(_get_store(repo_path), conv_id=conv_id, timeout_sec=timeout_sec, background=background)
+    conv = out.conversation
+    return json.dumps(
+        {
+            "conv_id": conv.conv_id, "retry_of": conv.retry_of, "harness": conv.harness, "role": conv.role,
+            "mode": conv.mode, "cwd": conv.cwd, "pid": conv.pid, "verdict": conv.verdict,
+            **_execution_fields(out),
         },
         ensure_ascii=False,
         indent=2,
@@ -238,20 +289,42 @@ def trio_status(
     conv_id: Optional[str] = None,
     repo_path: str = ".",
     limit: int = 15,
+    wait_sec: int = 0,
+    tail_lines: int = 0,
+    include_diff: bool = False,
+    full: bool = False,
 ) -> str:
     """Check worker progress or retrieve a conversation's response and diff by conv_id.
 
-    This is a quick lookup. Omit conv_id to list recent summaries. Poll while a worker is
-    running and use trio_reply for follow-up once a session is ready. Pass an absolute repo_path.
+    With conv_id, wait_sec waits up to 600 seconds and tail_lines returns recent log lines.
+    Use full=True for the entire response and include_diff=True for stored diff details.
+    response_path points to the Markdown file written at completion.
+    Omit conv_id to list recent summaries. Pass an absolute repo_path.
     """
     store = _get_store(repo_path)
     if conv_id:
-        conv = refresh_worker_status(store, store.get_conversation(conv_id))
-        return conv.model_dump_json(indent=2)
-    convs = [
-        refresh_worker_status(store, conv).model_dump(exclude={"last_response", "diff_stat", "diff_excerpt"})
-        for conv in store.list_conversations(limit=limit)
-    ]
+        conv = (
+            wait_for_conversation(store, conv_id, wait_sec)
+            if wait_sec > 0
+            else refresh_worker_status(store, store.get_conversation(conv_id))
+        )
+        data = conv.model_dump(exclude=set() if include_diff else {"diff_stat", "diff_excerpt"})
+        if not full:
+            data["last_response"] = conv.last_response[:300]
+        response_path = store.response_path(conv.conv_id)
+        if conv.status not in IN_PROGRESS and not response_path.is_file():
+            store.write_response(conv, backfill=True)
+        data["response_path"] = str(response_path)
+        if tail_lines > 0:
+            data["log_tail"] = read_log_tail(store, conv, tail_lines)
+        return json.dumps(data, ensure_ascii=False, indent=2)
+    compact = {"conv_id", "harness", "role", "mode", "status", "verdict", "updated_at"}
+    convs = []
+    for conv in store.list_conversations(limit=limit):
+        conv = refresh_worker_status(store, conv)
+        row = conv.model_dump(include=compact)
+        row["last_summary"] = (conv.last_response or conv.last_summary)[:200]
+        convs.append(row)
     return json.dumps({"conversations": convs}, ensure_ascii=False, indent=2)
 
 

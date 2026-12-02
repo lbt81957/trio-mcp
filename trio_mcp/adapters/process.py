@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -28,6 +29,7 @@ class ProcessResult:
     duration_sec: float
     stdout_log: Path | None = None
     stderr_log: Path | None = None
+    timed_out: bool = False
 
 
 def build_clean_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
@@ -41,6 +43,31 @@ def build_clean_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
     if extra_env:
         env.update(extra_env)
     return env
+
+
+_NPM_SHIM_RE = re.compile(r'"%(?:~)?dp0%[\\/]+([^"]+\.(?:[cm]?js))"\s+%\*', re.IGNORECASE)
+
+
+def _unwrap_npm_cmd_shim(cmd_path: Path) -> tuple[str, Path] | None:
+    """Resolve an npm-generated .cmd/.bat shim directly to (node_exe, js_entrypoint)."""
+    if os.name != "nt":
+        return None
+    try:
+        text = cmd_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    match = _NPM_SHIM_RE.search(text)
+    if not match:
+        return None
+    rel_js = match.group(1).replace("\\", os.sep).replace("/", os.sep).lstrip(os.sep)
+    js_path = (cmd_path.parent / rel_js).resolve()
+    if not js_path.is_file():
+        return None
+    sibling_node = cmd_path.parent / "node.exe"
+    node_exe = str(sibling_node) if sibling_node.is_file() else (shutil.which("node") or shutil.which("node.exe"))
+    if not node_exe:
+        return None
+    return node_exe, js_path
 
 
 def resolve_cli_command(binary_name: str, args: list[str]) -> tuple[list[str], str | None]:
@@ -70,6 +97,10 @@ def resolve_cli_command(binary_name: str, args: list[str]) -> tuple[list[str], s
     if lower.endswith(".ps1"):
         sibling_cmd = found_path.with_suffix(".cmd")
         if sibling_cmd.exists():
+            unwrapped = _unwrap_npm_cmd_shim(sibling_cmd)
+            if unwrapped:
+                node_exe, js_path = unwrapped
+                return [node_exe, str(js_path), *args], str(js_path)
             return ["cmd.exe", "/c", str(sibling_cmd), *args], str(sibling_cmd)
         return [
             "powershell",
@@ -82,6 +113,10 @@ def resolve_cli_command(binary_name: str, args: list[str]) -> tuple[list[str], s
             *args,
         ], found
     if lower.endswith(".cmd") or lower.endswith(".bat"):
+        unwrapped = _unwrap_npm_cmd_shim(found_path)
+        if unwrapped:
+            node_exe, js_path = unwrapped
+            return [node_exe, str(js_path), *args], str(js_path)
         return ["cmd.exe", "/c", found, *args], found
     return [found, *args], found
 
@@ -117,6 +152,7 @@ def run_cli_subprocess(
     """Run a CLI subprocess with stdin prompt passing and separated stdout/stderr logs."""
     start = time.monotonic()
     rc, stdout, stderr = -1, "", ""
+    timed_out = False
     if cwd is None or not Path(cwd).is_dir():
         stderr = f"[trio-mcp] Working directory does not exist or is not a directory: {cwd}"
     else:
@@ -128,6 +164,7 @@ def run_cli_subprocess(
         ):
             if stdin_text is not None:
                 stdin_file.write(stdin_text.encode("utf-8"))
+                stdin_file.flush()
                 stdin_file.seek(0)
             try:
                 proc = subprocess.Popen(
@@ -145,6 +182,7 @@ def run_cli_subprocess(
                 try:
                     rc = proc.wait(timeout=timeout_sec)
                 except subprocess.TimeoutExpired:
+                    timed_out = True
                     _terminate_process_group(proc)
                     stderr = f"[trio-mcp] Process timed out after {timeout_sec}s"
                     try:
@@ -176,4 +214,5 @@ def run_cli_subprocess(
         duration_sec=duration,
         stdout_log=stdout_log_path,
         stderr_log=stderr_log_path,
+        timed_out=timed_out,
     )

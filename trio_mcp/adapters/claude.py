@@ -9,6 +9,33 @@ from trio_mcp.adapters.base import AdapterHealth, TurnResult
 from trio_mcp.adapters.process import resolve_cli_command, run_cli_subprocess
 
 
+def _parse_claude_output(stdout: str) -> tuple[dict, str | None, list[str]]:
+    result, session_id, messages, partial = {}, None, [], []
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        session_id = event.get("session_id") or session_id
+        if event.get("type") == "result" or "result" in event:
+            result = event
+        elif event.get("type") == "assistant":
+            content = (event.get("message") or {}).get("content", [])
+            text = "\n".join(block["text"] for block in content if block.get("type") == "text")
+            if text:
+                messages.append(text)
+                partial.clear()
+        elif event.get("type") == "stream_event":
+            delta = (event.get("event") or {}).get("delta") or {}
+            if delta.get("type") == "text_delta":
+                partial.append(delta["text"])
+    if partial:
+        messages.append("".join(partial))
+    return result, session_id, messages
+
+
 class ClaudeAdapter:
     name = "claude"
 
@@ -53,11 +80,12 @@ class ClaudeAdapter:
         logs_dir: Path,
         run_id: str,
         timeout_sec: int = 300,
+        extra_env: dict[str, str] | None = None,
     ) -> TurnResult:
         """Run or resume a persistent Claude Code session."""
-        args = ["-p", "--output-format", "json"]
+        args = ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
         if sandbox == "read-only":
-            args.extend(["--permission-mode", "plan", "--tools", "Read,Grep,Glob"])
+            args.extend(["--permission-mode", "dontAsk", "--tools", "Read,Grep,Glob", "--allowedTools", "Read,Grep,Glob"])
         else:
             args.extend(["--permission-mode", "acceptEdits"])
         if effort:
@@ -82,29 +110,36 @@ class ClaudeAdapter:
             timeout_sec=timeout_sec,
             logs_dir=logs_dir,
             run_id=run_id,
+            extra_env=extra_env,
         )
 
+        outer, parsed_sid, messages = _parse_claude_output(res.stdout)
+        result_text = str(outer.get("result", "")).strip()
         if res.returncode != 0:
             return TurnResult(
                 adapter_name=self.name,
                 ok=False,
                 model=model,
-                session_id=session_id,
-                raw_error=f"claude exited {res.returncode}: {(res.stderr or res.stdout)[:500]}",
+                session_id=parsed_sid or session_id,
+                response_text=result_text or "\n\n".join(messages).strip(),
+                raw_error=(
+                    f"claude timed out after {timeout_sec}s" if res.timed_out
+                    else f"claude exited {res.returncode}: {(res.stderr or res.stdout)[:500]}"
+                ),
                 duration_sec=res.duration_sec,
                 stdout_log=str(res.stdout_log) if res.stdout_log else None,
                 stderr_log=str(res.stderr_log) if res.stderr_log else None,
+                timed_out=res.timed_out,
             )
 
-        try:
-            outer = json.loads(res.stdout)
-        except json.JSONDecodeError as exc:
+        if not outer:
             return TurnResult(
                 adapter_name=self.name,
                 ok=False,
                 model=model,
-                session_id=session_id,
-                raw_error=f"Failed to parse claude JSON output: {exc}",
+                session_id=parsed_sid or session_id,
+                response_text="\n\n".join(messages).strip(),
+                raw_error="Failed to parse claude JSON output: no result event",
                 duration_sec=res.duration_sec,
                 stdout_log=str(res.stdout_log) if res.stdout_log else None,
                 stderr_log=str(res.stderr_log) if res.stderr_log else None,
@@ -113,13 +148,11 @@ class ClaudeAdapter:
         model_usage = outer.get("modelUsage") or {}
         observed_model = next(iter(model_usage.keys()), None) or model
         is_error = bool(outer.get("is_error"))
-        result_text = str(outer.get("result", "")).strip()
-
         return TurnResult(
             adapter_name=self.name,
             ok=not is_error,
             model=observed_model,
-            session_id=outer.get("session_id") or session_id,
+            session_id=parsed_sid or session_id,
             response_text=result_text,
             raw_error=(result_text[:500] if is_error else None),
             duration_sec=res.duration_sec,

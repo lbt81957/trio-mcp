@@ -23,6 +23,29 @@ def _find_agy_binary() -> str | None:
     return None
 
 
+def _parse_agy_output(stdout: str) -> tuple[dict, str | None, list[str]]:
+    result, session_id = {}, None
+    messages: dict[int, list[str]] = {}
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        session_id = event.get("conversation_id") or session_id
+        if event.get("event") == "result":
+            result = event["result"]
+        elif event.get("event") == "step_update":
+            step = event["step_update"]
+            session_id = step.get("conversation_id") or session_id
+            if step.get("step_type") == "agent_response" and step.get("text_delta"):
+                messages.setdefault(step["step_index"], []).append(step["text_delta"])
+        elif "response" in event:
+            result = event
+    return result, result.get("conversation_id") or session_id, ["".join(parts) for parts in messages.values()]
+
+
 class AgyAdapter:
     name = "agy"
 
@@ -64,6 +87,7 @@ class AgyAdapter:
         logs_dir: Path,
         run_id: str,
         timeout_sec: int = 300,
+        extra_env: dict[str, str] | None = None,
     ) -> TurnResult:
         """Run or resume an Antigravity CLI turn without entering plan artifact mode."""
         bin_path = _find_agy_binary()
@@ -74,7 +98,7 @@ class AgyAdapter:
                 raw_error="agy binary not found",
             )
 
-        args = ["--output-format", "json"]
+        args = ["--output-format", "stream-json"]
         if sandbox == "read-only":
             args.append("--sandbox")
         if effort:
@@ -111,50 +135,57 @@ class AgyAdapter:
                 timeout_sec=timeout_sec,
                 logs_dir=logs_dir,
                 run_id=run_id,
+                extra_env=extra_env,
             )
         finally:
             if local_spill is not None:
                 local_spill.unlink(missing_ok=True)
+
+        payload, parsed_sid, messages = _parse_agy_output(res.stdout)
 
         if res.returncode != 0:
             return TurnResult(
                 adapter_name=self.name,
                 ok=False,
                 model=model,
-                session_id=session_id,
-                raw_error=f"agy exited {res.returncode}: {(res.stderr or res.stdout)[:500]}",
+                session_id=parsed_sid or session_id,
+                response_text="\n\n".join(messages).strip() or str(payload.get("response", "")).strip(),
+                raw_error=(
+                    f"agy timed out after {timeout_sec}s" if res.timed_out
+                    else f"agy exited {res.returncode}: {(res.stderr or res.stdout)[:500]}"
+                ),
                 duration_sec=res.duration_sec,
                 stdout_log=str(res.stdout_log) if res.stdout_log else None,
                 stderr_log=str(res.stderr_log) if res.stderr_log else None,
+                timed_out=res.timed_out,
             )
 
-        try:
-            payload = json.loads(res.stdout)
-        except json.JSONDecodeError as exc:
+        if not payload:
             return TurnResult(
                 adapter_name=self.name,
                 ok=False,
                 model=model,
-                session_id=session_id,
-                raw_error=f"Failed to parse agy JSON output: {exc}",
+                session_id=parsed_sid or session_id,
+                response_text="\n\n".join(messages).strip(),
+                raw_error="Failed to parse agy JSON output: expected a response object",
                 duration_sec=res.duration_sec,
                 stdout_log=str(res.stdout_log) if res.stdout_log else None,
                 stderr_log=str(res.stderr_log) if res.stderr_log else None,
             )
 
-        conv_id = payload.get("conversation_id") or session_id
-        response_text = str(payload.get("response", "")).strip()
+        final_response = str(payload.get("response", "")).strip()
         status = str(payload.get("status", ""))
         usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
-        ok = status.upper() == "SUCCESS" or bool(response_text)
+        ok = status.upper() == "SUCCESS" or (not status and bool(final_response))
+        response_text = messages[-1].strip() if ok and final_response and messages else final_response
 
         return TurnResult(
             adapter_name=self.name,
             ok=ok,
             model=model,
-            session_id=conv_id,
+            session_id=parsed_sid or session_id,
             response_text=response_text,
-            raw_error=None if status.upper() == "SUCCESS" else f"agy status={status}",
+            raw_error=None if ok else (payload.get("error") or f"agy status={status}"),
             duration_sec=res.duration_sec,
             stdout_log=str(res.stdout_log) if res.stdout_log else None,
             stderr_log=str(res.stderr_log) if res.stderr_log else None,

@@ -215,7 +215,7 @@ def dispatch(
     )
     if json_out:
         typer.echo(out.model_dump_json(indent=2))
-        ok = (out.turn.ok if out.turn else out.conversation.status in {"running", "active"})
+        ok = out.conversation.status in {"queued", "running", "done"}
         raise typer.Exit(0 if ok else 1)
 
     c = out.conversation
@@ -224,7 +224,7 @@ def dispatch(
         f"[bold]status:[/bold] {c.status}  [bold]worktree:[/bold] {escape(c.worktree_path or '-')}"
     )
     if bg:
-        if c.status == "failed":
+        if c.status in {"failed", "timeout"}:
             console.print(f"[red]Error:[/red] {escape(c.error or 'unknown error')}")
             raise typer.Exit(1)
         console.print(f"Spawned background worker (pid={c.pid}). Inspect with: trio status {c.conv_id} --repo {repo}")

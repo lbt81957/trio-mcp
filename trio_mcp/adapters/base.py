@@ -24,4 +24,5 @@ class TurnResult(BaseModel):
     duration_sec: float = 0.0
     stdout_log: str | None = None
     stderr_log: str | None = None
+    timed_out: bool = False
     usage: dict = Field(default_factory=dict)

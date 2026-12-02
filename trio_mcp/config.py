@@ -25,25 +25,25 @@ DEFAULT_ROLES: dict[str, RoleConfig] = {
     "strategist": RoleConfig(
         harness="agy",
         effort="medium",
-        timeout_sec=300,
+        timeout_sec=600,
         clean_context=True,
     ),
     "coder": RoleConfig(
         harness="codex",
         effort="xhigh",
-        timeout_sec=600,
+        timeout_sec=1800,
         use_worktree=True,
     ),
     "reviewer": RoleConfig(
         harness="codex",
         effort="high",
-        timeout_sec=300,
+        timeout_sec=1800,
         clean_context=False,
     ),
     "architect": RoleConfig(
         harness="claude",
         effort="high",
-        timeout_sec=300,
+        timeout_sec=1800,
         clean_context=False,
     ),
 }
@@ -76,6 +76,17 @@ def load_roles(repo_root: Path | None = None) -> dict[str, RoleConfig]:
     if repo_root is not None:
         _merge_toml_file(roles, Path(repo_root) / ".trio" / "roles.toml")
     return roles
+
+
+def repo_allows_unsandboxed_write(repo_root: Path, harness: str) -> bool:
+    """Read an explicit per-harness opt-in from the repository's roles.toml."""
+    path = repo_root / ".trio" / "roles.toml"
+    if not path.is_file():
+        return False
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    harnesses = data.get("harnesses")
+    config = harnesses.get(harness) if isinstance(harnesses, dict) else None
+    return isinstance(config, dict) and config.get("allow_unsandboxed_write") is True
 
 
 def resolve_target(

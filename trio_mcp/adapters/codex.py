@@ -10,7 +10,7 @@ from trio_mcp.adapters.base import AdapterHealth, TurnResult
 from trio_mcp.adapters.process import resolve_cli_command, run_cli_subprocess
 
 
-def _parse_codex_jsonl(stdout: str) -> tuple[str | None, str | None, dict[str, Any], str]:
+def _parse_codex_jsonl(stdout: str) -> tuple[str | None, str | None, dict[str, Any], list[str]]:
     session_id: str | None = None
     observed_model: str | None = None
     usage: dict[str, Any] = {}
@@ -35,7 +35,7 @@ def _parse_codex_jsonl(stdout: str) -> tuple[str | None, str | None, dict[str, A
         if ev.get("type") == "turn.completed" and isinstance(ev.get("usage"), dict):
             usage = ev["usage"]
 
-    return session_id, observed_model, usage, "\n\n".join(messages).strip()
+    return session_id, observed_model, usage, messages
 
 
 class CodexAdapter:
@@ -75,6 +75,7 @@ class CodexAdapter:
         logs_dir: Path,
         run_id: str,
         timeout_sec: int = 300,
+        extra_env: dict[str, str] | None = None,
     ) -> TurnResult:
         """Run or resume a persistent Codex session (read-only or workspace-write)."""
         # Never embed inner double-quotes in -c flags because Windows cmd.exe /c mangles outer quoting.
@@ -123,8 +124,9 @@ class CodexAdapter:
             timeout_sec=timeout_sec,
             logs_dir=logs_dir,
             run_id=run_id,
+            extra_env=extra_env,
         )
-        parsed_sid, observed_model, usage, text = _parse_codex_jsonl(res.stdout)
+        parsed_sid, observed_model, usage, messages = _parse_codex_jsonl(res.stdout)
         effective_sid = parsed_sid or session_id
         effective_model = observed_model or model
 
@@ -134,12 +136,16 @@ class CodexAdapter:
                 ok=False,
                 model=effective_model,
                 session_id=effective_sid,
-                response_text=text,
-                raw_error=f"codex exited {res.returncode}: {(res.stderr or res.stdout)[:500]}",
+                response_text="\n\n".join(messages).strip(),
+                raw_error=(
+                    f"codex timed out after {timeout_sec}s" if res.timed_out
+                    else f"codex exited {res.returncode}: {(res.stderr or res.stdout)[:500]}"
+                ),
                 duration_sec=res.duration_sec,
                 stdout_log=str(res.stdout_log) if res.stdout_log else None,
                 stderr_log=str(res.stderr_log) if res.stderr_log else None,
                 usage=usage,
+                timed_out=res.timed_out,
             )
 
         return TurnResult(
@@ -147,7 +153,7 @@ class CodexAdapter:
             ok=True,
             model=effective_model,
             session_id=effective_sid,
-            response_text=text,
+            response_text=messages[-1] if messages else "",
             duration_sec=res.duration_sec,
             stdout_log=str(res.stdout_log) if res.stdout_log else None,
             stderr_log=str(res.stderr_log) if res.stderr_log else None,

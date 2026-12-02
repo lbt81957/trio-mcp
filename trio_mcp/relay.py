@@ -3,19 +3,27 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
+import time
 import uuid
+from collections import deque
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel
 
 from trio_mcp.adapters import AgyAdapter, ClaudeAdapter, CodexAdapter, TurnResult
-from trio_mcp.config import resolve_target
-from trio_mcp.store import ConversationRecord, TrioStore, utc_now_iso
+from trio_mcp.config import load_roles, repo_allows_unsandboxed_write, resolve_target
+from trio_mcp.store import IN_PROGRESS, ConversationRecord, TrioStore, utc_now_iso
+
+
+logger = logging.getLogger(__name__)
+REVIEW_INSTRUCTION = "End your FINAL message with a first line of exactly PASS or REVISE."
 
 
 class RelayOutcome(BaseModel):
@@ -26,6 +34,15 @@ class RelayOutcome(BaseModel):
     verdict: str | None = None
     revise_count: int = 0
     escalation_advisory: str | None = None
+
+
+def apply_turn_result(conv: ConversationRecord, turn: TurnResult) -> None:
+    conv.remote_session_id = turn.session_id or conv.remote_session_id
+    conv.status = "timeout" if turn.timed_out else "done" if turn.ok else "failed"
+    conv.last_summary = (turn.response_text or turn.raw_error or "")[:300]
+    conv.last_response = turn.response_text
+    conv.error = turn.raw_error
+    conv.updated_at = utc_now_iso()
 
 
 def get_adapter(name: str):
@@ -88,6 +105,232 @@ def _create_isolated_worktree(store: TrioStore, conv_id: str) -> tuple[Path, str
     return worktree_dir, branch_name, base_sha
 
 
+def _job_stem(conv: ConversationRecord, run_id: str) -> str:
+    return conv.conv_id if run_id == f"dispatch_{conv.conv_id}" else run_id
+
+
+def _role_timeout(store: TrioStore, conv: ConversationRecord) -> int:
+    role = conv.role or {"ask": "strategist", "dispatch": "coder", "review": "reviewer"}[conv.mode]
+    roles = load_roles(store.repo_root)
+    return roles[role].timeout_sec if role in roles else 1800
+
+
+def _worker_temp_env(store: TrioStore, conv_id: str) -> dict[str, str]:
+    path = store.tmp_dir / conv_id
+    path.mkdir(parents=True, exist_ok=True)
+    return dict.fromkeys(("TMP", "TEMP", "TMPDIR"), str(path))
+
+
+def _remove_worker_temp(store: TrioStore, conv_id: str) -> None:
+    path = store.tmp_dir / conv_id
+    try:
+        resolved_root = store.tmp_dir.resolve()
+        resolved_path = path.resolve()
+        if resolved_root != store.tmp_dir or resolved_path != path or resolved_path.parent != resolved_root:
+            raise OSError(f"Temporary directory resolves outside its expected location: {resolved_path}")
+        shutil.rmtree(path)
+    except FileNotFoundError:
+        pass
+    except (OSError, RuntimeError) as exc:
+        logger.warning("Could not remove worker temporary directory %s: %s", path, exc)
+
+
+def _execute_turn(
+    store: TrioStore,
+    conv: ConversationRecord,
+    prompt: str,
+    *,
+    run_id: str,
+    sandbox: str,
+    mode: str,
+    session_id: str | None = None,
+    adapter_override: Any | None = None,
+    worker: bool = False,
+) -> TurnResult:
+    cwd = Path(conv.cwd)
+    if not cwd.is_dir():
+        raise RuntimeError(f"Working directory for {conv.conv_id} no longer exists: {cwd}")
+    context_file = store.trio_dir / "context.md"
+    if context_file.is_file():
+        prompt = f"Repository context (auto-included)\n\n{context_file.read_text(encoding='utf-8')}\n\n{prompt}"
+    if conv.mode == "review" or conv.role == "reviewer":
+        prompt = f"{prompt}\n\n{REVIEW_INSTRUCTION}"
+    adapter = adapter_override or get_adapter(conv.harness)
+    use_worker_temp = worker or conv.mode == "dispatch"
+    extra_env = {}
+    try:
+        if use_worker_temp:
+            extra_env = {"extra_env": _worker_temp_env(store, conv.conv_id)}
+        turn = adapter.run_turn(
+            prompt=prompt,
+            cwd=cwd,
+            sandbox=sandbox,
+            session_id=session_id,
+            model=conv.model,
+            effort=conv.effort,
+            logs_dir=store.logs_dir,
+            run_id=run_id,
+            timeout_sec=conv.timeout_sec if conv.timeout_sec is not None else _role_timeout(store, conv),
+            **extra_env,
+        )
+    finally:
+        if use_worker_temp and not worker:
+            _remove_worker_temp(store, conv.conv_id)
+
+    conv.harness = adapter.name
+    if conv.mode == "review":
+        apply_review_result(store, conv, turn, conv.review_key or f"{cwd}:HEAD")
+    else:
+        apply_turn_result(conv, turn)
+    if mode == "reply":
+        conv.turn_count += 1
+    if conv.mode == "dispatch" and conv.worktree_path:
+        try:
+            conv.diff_stat, conv.diff_excerpt = capture_git_diff(cwd, conv.base_sha or "HEAD")
+        except (OSError, RuntimeError) as exc:
+            logger.warning("Could not capture worktree diff for %s: %s", conv.conv_id, exc)
+    return turn
+
+
+def _run_conversation(
+    store: TrioStore,
+    conv: ConversationRecord,
+    prompt: str,
+    *,
+    background: bool,
+    run_id: str,
+    sandbox: str,
+    mode: str,
+    session_id: str | None = None,
+    adapter_override: Any | None = None,
+) -> RelayOutcome:
+    if background:
+        return _launch_background_job(
+            store, conv, prompt, run_id=run_id, sandbox=sandbox, mode=mode, session_id=session_id,
+        )
+    conv.status = "running"
+    conv.pid = None
+    conv.run_id = run_id
+    store.save_conversation(conv, start_reply=mode == "reply")
+    try:
+        turn = _execute_turn(
+            store, conv, prompt, run_id=run_id, sandbox=sandbox, mode=mode,
+            session_id=session_id, adapter_override=adapter_override,
+        )
+    except Exception as exc:
+        turn = TurnResult(adapter_name=conv.harness, ok=False, raw_error=str(exc))
+        apply_turn_result(conv, turn)
+        if conv.mode == "review":
+            conv.verdict = "UNKNOWN"
+    try:
+        store.write_response(conv)
+    except OSError:
+        logger.exception("Could not write response file for %s", conv.conv_id)
+    store.save_conversation(conv)
+    return RelayOutcome(
+        conversation=conv, turn=turn, diff_stat=conv.diff_stat, diff_excerpt=conv.diff_excerpt,
+        verdict=conv.verdict, revise_count=conv.revise_count, escalation_advisory=conv.escalation_advisory,
+    )
+
+
+def write_job_file(path: Path, payload: dict) -> None:
+    pending = path.with_suffix(".json.tmp")
+    try:
+        pending.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        pending.replace(path)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def finish_background_job(store: TrioStore, conv: ConversationRecord, job_file: Path, payload: dict) -> None:
+    payload.update(status=conv.status, finished_at=conv.updated_at)
+    try:
+        write_job_file(job_file, payload)
+    except OSError:
+        logger.exception("Could not update job metadata for %s", conv.conv_id)
+    error = " ".join((conv.error or conv.status).splitlines())
+    terminal = f"DONE {conv.updated_at}" if conv.status == "done" else f"FAILED {conv.updated_at} {error}"
+    stem = job_file.name.removesuffix(".job.json")
+    try:
+        with (store.logs_dir / f"{stem}.worker.log").open("a", encoding="utf-8") as log_file:
+            log_file.write(terminal + "\n")
+    except OSError:
+        logger.exception("Could not write terminal worker log for %s", conv.conv_id)
+
+
+def _launch_background_job(
+    store: TrioStore,
+    conv: ConversationRecord,
+    prompt: str,
+    *,
+    run_id: str,
+    sandbox: str,
+    mode: str,
+    session_id: str | None = None,
+) -> RelayOutcome:
+    conv_id = conv.conv_id
+    job_stem = _job_stem(conv, run_id)
+    job_file = store.logs_dir / f"{job_stem}.job.json"
+    job_payload = {
+        "harness": conv.harness,
+        "prompt": prompt,
+        "cwd": conv.cwd,
+        "model": conv.model,
+        "effort": conv.effort,
+        "timeout_sec": conv.timeout_sec,
+        "run_id": run_id,
+        "sandbox": sandbox,
+        "mode": mode,
+        "session_id": session_id,
+        "review_key": conv.review_key,
+        "status": "queued",
+    }
+    conv.status = "queued"
+    conv.pid = None
+    conv.run_id = run_id
+    conv.error = None
+    conv.last_summary = f"Queued in background ({conv.harness}, effort={conv.effort})..."
+    conv.updated_at = utc_now_iso()
+    store.save_conversation(conv, start_reply=mode == "reply")
+
+    env = os.environ.copy()
+    # Run the same checkout as the launcher, including when invoked from a worktree.
+    source_root = str(Path(__file__).resolve().parents[1])
+    python_path = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = os.pathsep.join((source_root, python_path)) if python_path else source_root
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(store.repo_root),
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    try:
+        write_job_file(job_file, job_payload)
+        env.update(_worker_temp_env(store, conv_id))
+        with (store.logs_dir / f"{job_stem}.worker.log").open("wb") as log_file:
+            log_file.write((conv.last_summary + "\n").encode("utf-8"))
+            log_file.flush()
+            proc = subprocess.Popen(
+                [sys.executable, "-P", "-m", "trio_mcp.worker", str(store.repo_root), conv_id, str(job_file)],
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                **popen_kwargs,
+            )
+    except OSError as exc:
+        _remove_worker_temp(store, conv_id)
+        if store.fail_running_worker(conv_id, None, f"Could not launch background worker: {exc}"):
+            failed = store.get_conversation(conv_id)
+            finish_background_job(store, failed, job_file, job_payload)
+            store.write_response(failed)
+    else:
+        store.set_worker_pid(conv_id, run_id, proc.pid)
+    return RelayOutcome(conversation=store.get_conversation(conv_id))
+
+
 def ask_peer(
     store: TrioStore,
     *,
@@ -98,12 +341,11 @@ def ask_peer(
     model: str | None = None,
     clean_context: bool | None = None,
     timeout_sec: int | None = None,
+    background: bool = False,
     adapter_override: Any | None = None,
 ) -> RelayOutcome:
     """Consult another AI harness read-only (default: strategist -> agy with zero codebase context)."""
     harness_name, norm_role, cfg = resolve_target(to, role, store.repo_root)
-    adapter = adapter_override or get_adapter(harness_name)
-
     use_clean = cfg.clean_context if clean_context is None else clean_context
     eff_effort = effort if effort is not None else (cfg.effort or "high")
     eff_model = model if model is not None else cfg.model
@@ -118,39 +360,34 @@ def ask_peer(
         target_cwd = (store.scratch_ctx_dir / conv_id).resolve()
         target_cwd.mkdir(parents=True, exist_ok=True)
 
-    turn = adapter.run_turn(
-        prompt=prompt,
-        cwd=target_cwd,
-        sandbox="read-only",
-        session_id=None,
-        model=eff_model,
-        effort=eff_effort,
-        logs_dir=store.logs_dir,
-        run_id=run_id,
-        timeout_sec=eff_timeout,
-    )
     now = utc_now_iso()
     conv = ConversationRecord(
         conv_id=conv_id,
-        harness=adapter.name,
+        harness=harness_name,
         role=norm_role,
         mode="ask",
-        remote_session_id=turn.session_id,
         cwd=str(target_cwd),
         effort=eff_effort,
         model=eff_model,
         timeout_sec=eff_timeout,
         clean_context=use_clean,
-        turn_count=1,
-        status="active" if turn.ok else "failed",
-        last_summary=(turn.response_text or turn.raw_error or "")[:300],
-        last_response=turn.response_text,
-        error=turn.raw_error,
+        run_id=run_id,
+        original_prompt=prompt,
         created_at=now,
         updated_at=now,
     )
-    store.save_conversation(conv)
-    return RelayOutcome(conversation=conv, turn=turn)
+    return _run_conversation(
+        store, conv, prompt, background=background, run_id=run_id,
+        sandbox="read-only", mode="ask", adapter_override=adapter_override,
+    )
+
+
+def _check_write_dispatch(store: TrioStore, harness: str, allowed: bool) -> None:
+    if os.name == "nt" and harness != "codex" and not allowed and not repo_allows_unsandboxed_write(store.repo_root, harness):
+        raise PermissionError(
+            f"Write dispatch to '{harness}' on native Windows lacks an OS write sandbox. "
+            "Use Codex, pass allow_unsandboxed_write=True explicitly, or opt in for this harness in .trio/roles.toml."
+        )
 
 
 def dispatch_peer(
@@ -169,11 +406,7 @@ def dispatch_peer(
 ) -> RelayOutcome:
     """Dispatch a coding task into an isolated git worktree (sync or detached background job)."""
     harness_name, norm_role, cfg = resolve_target(to, role, store.repo_root)
-    if os.name == "nt" and harness_name != "codex" and not allow_unsandboxed_write:
-        raise PermissionError(
-            f"Write dispatch to '{harness_name}' on native Windows lacks an OS write sandbox. "
-            "Use role='coder' / to='codex' (verified workspace-write sandbox) or pass allow_unsandboxed_write=True explicitly."
-        )
+    _check_write_dispatch(store, harness_name, allow_unsandboxed_write)
 
     eff_worktree = True if use_worktree is None else use_worktree
     eff_effort = effort if effort is not None else (cfg.effort or "xhigh")
@@ -205,86 +438,68 @@ def dispatch_peer(
         effort=eff_effort,
         model=eff_model,
         timeout_sec=eff_timeout,
+        run_id=run_id,
+        original_prompt=prompt,
+        allow_unsandboxed_write=allow_unsandboxed_write,
         created_at=now,
         updated_at=now,
     )
-    if background:
-        job_file = store.logs_dir / f"{conv_id}.job.json"
-        job_payload = {
-            "harness": harness_name,
-            "prompt": prompt,
-            "cwd": str(target_cwd),
-            "worktree_path": conv.worktree_path,
-            "model": eff_model,
-            "effort": eff_effort,
-            "timeout_sec": eff_timeout,
-            "run_id": run_id,
-        }
-        conv.status = "running"
-        conv.last_summary = f"Running in background ({harness_name}, effort={eff_effort})..."
-        store.save_conversation(conv)
-
-        env = os.environ.copy()
-        # Run the same checkout as the launcher, including when invoked from a worktree.
-        source_root = str(Path(__file__).resolve().parents[1])
-        python_path = env.get("PYTHONPATH")
-        env["PYTHONPATH"] = os.pathsep.join((source_root, python_path)) if python_path else source_root
-        popen_kwargs: dict[str, Any] = {
-            "cwd": str(store.repo_root),
-            "env": env,
-            "stdin": subprocess.DEVNULL,
-        }
-        if os.name == "nt":
-            popen_kwargs["creationflags"] = (
-                subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
-            )
-        else:
-            popen_kwargs["start_new_session"] = True
-
-        try:
-            job_file.write_text(json.dumps(job_payload, ensure_ascii=False), encoding="utf-8")
-            with (store.logs_dir / f"{conv_id}.worker.log").open("ab") as log_file:
-                proc = subprocess.Popen(
-                    [sys.executable, "-P", "-m", "trio_mcp.worker", str(store.repo_root), conv_id, str(job_file)],
-                    stdout=log_file,
-                    stderr=subprocess.STDOUT,
-                    **popen_kwargs,
-                )
-        except OSError as exc:
-            store.fail_running_worker(conv_id, None, f"Could not launch background worker: {exc}")
-        else:
-            store.set_worker_pid(conv_id, proc.pid)
-        return RelayOutcome(conversation=store.get_conversation(conv_id))
-
-    adapter = adapter_override or get_adapter(harness_name)
-    turn = adapter.run_turn(
-        prompt=prompt,
-        cwd=target_cwd,
-        sandbox="workspace-write",
-        session_id=None,
-        model=eff_model,
-        effort=eff_effort,
-        logs_dir=store.logs_dir,
-        run_id=run_id,
-        timeout_sec=eff_timeout,
+    return _run_conversation(
+        store, conv, prompt, background=background, run_id=run_id,
+        sandbox="workspace-write", mode="dispatch", adapter_override=adapter_override,
     )
-    diff_stat, diff_excerpt = capture_git_diff(target_cwd, base_sha) if base_sha else ("", "")
 
-    conv.harness = adapter.name
-    conv.remote_session_id = turn.session_id
-    conv.status = "active" if turn.ok else "failed"
-    conv.last_summary = (turn.response_text or turn.raw_error or "")[:300]
-    conv.last_response = turn.response_text
-    conv.diff_stat = diff_stat
-    conv.diff_excerpt = diff_excerpt
-    conv.error = turn.raw_error
-    conv.updated_at = utc_now_iso()
-    store.save_conversation(conv)
-    return RelayOutcome(
-        conversation=conv,
-        turn=turn,
-        diff_stat=diff_stat,
-        diff_excerpt=diff_excerpt,
+
+def retry_peer(
+    store: TrioStore,
+    *,
+    conv_id: str,
+    timeout_sec: int | None = None,
+    background: bool = True,
+    adapter_override: Any | None = None,
+) -> RelayOutcome:
+    """Replay the first prompt in a new session in the original working directory."""
+    original = refresh_worker_status(store, store.get_conversation(conv_id))
+    if original.status not in {"failed", "timeout"}:
+        raise ValueError(f"Conversation {conv_id} must be failed or timed out to retry.")
+    if original.cleaned or not Path(original.cwd).is_dir():
+        raise RuntimeError(f"Working directory for {conv_id} no longer exists or has been cleaned up: {original.cwd}")
+    if original.mode == "dispatch":
+        _check_write_dispatch(store, original.harness, original.allow_unsandboxed_write)
+
+    prompt, review_key = original.original_prompt, original.review_key
+    if prompt is None:
+        # Older detached runs kept the original prompt only in the job payload.
+        original_run = f"{original.mode}_{conv_id}"
+        job_file = store.logs_dir / f"{_job_stem(original, original_run)}.job.json"
+        try:
+            payload = json.loads(job_file.read_text(encoding="utf-8"))
+            if isinstance(payload, dict):
+                prompt, review_key = payload.get("prompt"), payload.get("review_key")
+        except (OSError, ValueError):
+            pass
+    if not isinstance(prompt, str):
+        raise ValueError(f"Conversation {conv_id} has no saved original prompt. Submit it again as a new request.")
+
+    prefix = {"ask": "conv", "dispatch": "wrk", "review": "rev"}[original.mode]
+    new_id = f"{prefix}_{uuid.uuid4().hex[:8]}"
+    now = utc_now_iso()
+    conv = ConversationRecord(
+        conv_id=new_id, harness=original.harness, role=original.role, mode=original.mode,
+        cwd=original.cwd, worktree_path=original.worktree_path, branch_name=original.branch_name,
+        clean_context=original.clean_context, base_sha=original.base_sha, effort=original.effort,
+        model=original.model, timeout_sec=timeout_sec if timeout_sec is not None else original.timeout_sec,
+        diff_stat=original.diff_stat if original.mode == "review" else "",
+        diff_excerpt=original.diff_excerpt if original.mode == "review" else "",
+        original_prompt=prompt, review_key=review_key, retry_of=conv_id,
+        allow_unsandboxed_write=original.allow_unsandboxed_write, created_at=now, updated_at=now,
+    )
+    if conv.timeout_sec is None:
+        conv.timeout_sec = _role_timeout(store, conv)
+    return _run_conversation(
+        store, conv, prompt, background=background, run_id=f"{conv.mode}_{new_id}",
+        sandbox="workspace-write" if conv.mode == "dispatch" else "read-only",
+        mode=conv.mode, adapter_override=adapter_override,
     )
 
 
@@ -325,10 +540,62 @@ def is_pid_alive(pid: int) -> bool:
 
 
 def refresh_worker_status(store: TrioStore, conv: ConversationRecord) -> ConversationRecord:
-    if conv.status == "running" and conv.pid is not None and not is_pid_alive(conv.pid):
-        store.fail_running_worker(conv.conv_id, conv.pid, "Worker process exited unexpectedly (orphaned)")
-        return store.get_conversation(conv.conv_id)
+    if conv.status in IN_PROGRESS and conv.pid is not None and not is_pid_alive(conv.pid):
+        changed = store.fail_running_worker(conv.conv_id, conv.pid, "Worker process exited unexpectedly (orphaned)")
+        conv = store.get_conversation(conv.conv_id)
+        if changed and conv.run_id:
+            job_file = store.logs_dir / f"{_job_stem(conv, conv.run_id)}.job.json"
+            try:
+                payload = json.loads(job_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                payload = {}
+            _remove_worker_temp(store, conv.conv_id)
+            finish_background_job(store, conv, job_file, payload if isinstance(payload, dict) else {})
     return conv
+
+
+def wait_for_conversation(store: TrioStore, conv_id: str, wait_sec: int) -> ConversationRecord:
+    deadline = time.monotonic() + min(max(wait_sec, 0), 600)
+    while True:
+        conv = refresh_worker_status(store, store.get_conversation(conv_id))
+        remaining = deadline - time.monotonic()
+        if conv.status not in IN_PROGRESS or remaining <= 0:
+            return conv
+        time.sleep(min(1, remaining))
+
+
+def read_log_tail(store: TrioStore, conv: ConversationRecord, tail_lines: int) -> str:
+    if tail_lines <= 0:
+        return ""
+
+    run_ids = [conv.run_id] if conv.run_id else [f"{conv.mode}_{conv.conv_id}"]
+    if not conv.run_id and conv.turn_count > 1:
+        run_ids.append(f"reply_{conv.conv_id}_t{conv.turn_count}")
+    paths = [
+        store.logs_dir / f"{run_id}.{kind}.log"
+        for run_id in run_ids
+        for kind in ("stdout", "stderr", "worker")
+    ]
+    if not conv.run_id or conv.run_id == f"dispatch_{conv.conv_id}":
+        paths.append(store.logs_dir / f"{conv.conv_id}.worker.log")
+
+    latest = None
+    latest_mtime = -1
+    for path in paths:
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            continue
+        if stat.st_size and stat.st_mtime_ns > latest_mtime:
+            latest = path
+            latest_mtime = stat.st_mtime_ns
+    if latest is None:
+        return ""
+    try:
+        with latest.open(encoding="utf-8", errors="replace") as log_file:
+            return "".join(deque(log_file, maxlen=tail_lines))
+    except FileNotFoundError:
+        return ""
 
 
 def reply_peer(
@@ -339,6 +606,7 @@ def reply_peer(
     effort: str | None = None,
     model: str | None = None,
     timeout_sec: int | None = None,
+    background: bool = False,
     adapter_override: Any | None = None,
 ) -> RelayOutcome:
     """Continue a lossless multi-turn ask or dispatch conversation."""
@@ -346,12 +614,13 @@ def reply_peer(
     cwd = Path(conv.cwd)
     if not cwd.is_dir():
         raise RuntimeError(f"Working directory for {conv_id} no longer exists: {cwd}")
-    if conv.status == "running":
+    if conv.status in IN_PROGRESS:
         raise RuntimeError(f"Conversation {conv_id} is still running in the background; check status first.")
     if not conv.remote_session_id:
         raise RuntimeError(f"Conversation {conv_id} has no remote_session_id to resume.")
+    if not conv.resumable:
+        raise RuntimeError(f"Conversation {conv_id} is no longer resumable.")
 
-    adapter = adapter_override or get_adapter(conv.harness)
     sandbox = "workspace-write" if conv.mode == "dispatch" else "read-only"
     eff_effort = effort if effort is not None else conv.effort
     if eff_effort is None:
@@ -359,52 +628,45 @@ def reply_peer(
     eff_model = model if model is not None else conv.model
     eff_timeout = timeout_sec if timeout_sec is not None else conv.timeout_sec
     if eff_timeout is None:
-        eff_timeout = 600 if conv.mode == "dispatch" else 300
+        eff_timeout = _role_timeout(store, conv)
     run_id = f"reply_{conv_id}_t{conv.turn_count + 1}"
 
-    turn = adapter.run_turn(
-        prompt=message,
-        cwd=cwd,
-        sandbox=sandbox,
-        session_id=conv.remote_session_id,
-        model=eff_model,
-        effort=eff_effort,
-        logs_dir=store.logs_dir,
-        run_id=run_id,
-        timeout_sec=eff_timeout,
-    )
-    diff_stat, diff_excerpt = ("", "")
-    if conv.mode == "dispatch" and conv.worktree_path and cwd.is_dir():
-        diff_stat, diff_excerpt = capture_git_diff(cwd, conv.base_sha or "HEAD")
-
-    conv.turn_count += 1
-    conv.remote_session_id = turn.session_id or conv.remote_session_id
     conv.effort = eff_effort
     conv.model = eff_model
     conv.timeout_sec = eff_timeout
-    conv.status = "active" if turn.ok else "failed"
-    conv.last_summary = (turn.response_text or turn.raw_error or "")[:300]
-    conv.last_response = turn.response_text
-    conv.diff_stat = diff_stat
-    conv.diff_excerpt = diff_excerpt
-    conv.error = turn.raw_error
-    conv.updated_at = utc_now_iso()
-    store.save_conversation(conv)
-
-    return RelayOutcome(
-        conversation=conv,
-        turn=turn,
-        diff_stat=diff_stat,
-        diff_excerpt=diff_excerpt,
+    return _run_conversation(
+        store, conv, message, background=background, run_id=run_id, sandbox=sandbox,
+        mode="reply", session_id=conv.remote_session_id, adapter_override=adapter_override,
     )
 
 
 def _parse_review_verdict(text: str) -> str:
-    for line in text.splitlines():
-        match = re.search(r"\b(PASS|REVISE)\b", line.replace("**", "").replace("__", "").replace("`", ""), re.I)
+    lines = text.splitlines()
+    first = next((line for line in lines if line.strip()), "")
+    match = re.match(r"^\s*\**(PASS|REVISE)\**\b", first)
+    if match:
+        return match.group(1)
+    for line in lines:
+        match = re.fullmatch(r"\s*Verdict:\s*\**(PASS|REVISE)\**\s*", line)
         if match:
-            return match.group(1).upper()
-    return "REVISE"
+            return match.group(1)
+    return "UNKNOWN"
+
+
+def apply_review_result(store: TrioStore, conv: ConversationRecord, turn: TurnResult, review_key: str) -> None:
+    apply_turn_result(conv, turn)
+    verdict = _parse_review_verdict(turn.response_text) if turn.ok and not turn.timed_out else "UNKNOWN"
+    conv.verdict = verdict
+    conv.revise_count = (
+        store.record_review_outcome(review_key, verdict) if verdict != "UNKNOWN" else store.get_revise_count(review_key)
+    )
+    conv.last_summary = f"{verdict}: {conv.last_summary[:260]}"
+    conv.escalation_advisory = None
+    if verdict == "REVISE" and conv.revise_count >= 2:
+        conv.escalation_advisory = (
+            f"This review target has received {conv.revise_count} consecutive REVISE verdicts. "
+            "Escalate to human judgment instead of looping automatically."
+        )
 
 
 def review_diff(
@@ -417,12 +679,11 @@ def review_diff(
     effort: str | None = None,
     model: str | None = None,
     timeout_sec: int | None = None,
+    background: bool = False,
     adapter_override: Any | None = None,
 ) -> RelayOutcome:
     """Run a zero-context read-only code review over repo or worktree diff."""
     harness_name, norm_role, cfg = resolve_target(to, role, store.repo_root)
-    adapter = adapter_override or get_adapter(harness_name)
-
     eff_effort = effort if effort is not None else (cfg.effort or "high")
     eff_model = model if model is not None else cfg.model
     eff_timeout = timeout_sec if timeout_sec is not None else cfg.timeout_sec
@@ -439,27 +700,31 @@ def review_diff(
     diff_stat, diff_excerpt = capture_git_diff(review_root, base_sha or "HEAD")
     conv_id = f"rev_{uuid.uuid4().hex[:8]}"
     now = utc_now_iso()
+    conv = ConversationRecord(
+        conv_id=conv_id,
+        harness=harness_name,
+        role=norm_role,
+        mode="review",
+        cwd=str(review_root),
+        effort=eff_effort,
+        model=eff_model,
+        timeout_sec=eff_timeout,
+        base_sha=base_sha,
+        diff_stat=diff_stat,
+        diff_excerpt=diff_excerpt,
+        review_key=review_key,
+        created_at=now,
+        updated_at=now,
+    )
 
     if not diff_stat.strip() and not diff_excerpt.strip():
-        conv = ConversationRecord(
-            conv_id=conv_id,
-            harness=adapter.name,
-            role=norm_role,
-            mode="review",
-            cwd=str(review_root),
-            effort=eff_effort,
-            model=eff_model,
-            timeout_sec=eff_timeout,
-            base_sha=base_sha,
-            status="active",
-            last_summary="PASS (no changes to review)",
-            last_response="PASS\nNo changes detected relative to the review base.",
-            created_at=now,
-            updated_at=now,
-        )
-        store.record_review_outcome(review_key, "PASS")
+        conv.harness = adapter_override.name if adapter_override else harness_name
+        conv.verdict = "UNKNOWN"
+        conv.revise_count = store.get_revise_count(review_key)
+        conv.last_summary = conv.last_response = "No changes detected relative to the review base."
+        store.write_response(conv)
         store.save_conversation(conv)
-        return RelayOutcome(conversation=conv, verdict="PASS", revise_count=0)
+        return RelayOutcome(conversation=conv, verdict=conv.verdict, revise_count=conv.revise_count)
 
     focus_block = f"\nExtra focus requested by user:\n{focus.strip()}\n" if focus and focus.strip() else ""
     prompt = (
@@ -473,60 +738,11 @@ def review_diff(
         f"Diff excerpt:\n```diff\n{diff_excerpt}\n```"
     )
 
-    turn = adapter.run_turn(
-        prompt=prompt,
-        cwd=review_root,
-        sandbox="read-only",
-        session_id=None,
-        model=eff_model,
-        effort=eff_effort,
-        logs_dir=store.logs_dir,
-        run_id=f"review_{conv_id}",
-        timeout_sec=eff_timeout,
-    )
-
-    verdict = _parse_review_verdict(turn.response_text) if turn.ok else "REVISE"
-    revise_count = (
-        store.record_review_outcome(review_key, verdict) if turn.ok else store.get_revise_count(review_key)
-    )
-
-    advisory: str | None = None
-    if turn.ok and verdict == "REVISE" and revise_count >= 2:
-        advisory = (
-            f"This review target has received {revise_count} consecutive REVISE verdicts. "
-            "Escalate to human judgment instead of looping automatically."
-        )
-
-    conv = ConversationRecord(
-        conv_id=conv_id,
-        harness=adapter.name,
-        role=norm_role,
-        mode="review",
-        remote_session_id=turn.session_id,
-        cwd=str(review_root),
-        effort=eff_effort,
-        model=eff_model,
-        timeout_sec=eff_timeout,
-        base_sha=base_sha,
-        status="active" if turn.ok else "failed",
-        last_summary=f"{verdict}: {(turn.response_text or turn.raw_error or '')[:260]}",
-        last_response=turn.response_text,
-        diff_stat=diff_stat,
-        diff_excerpt=diff_excerpt,
-        error=turn.raw_error,
-        created_at=now,
-        updated_at=utc_now_iso(),
-    )
-    store.save_conversation(conv)
-
-    return RelayOutcome(
-        conversation=conv,
-        turn=turn,
-        diff_stat=diff_stat,
-        diff_excerpt=diff_excerpt,
-        verdict=verdict,
-        revise_count=revise_count,
-        escalation_advisory=advisory,
+    run_id = f"review_{conv_id}"
+    conv.original_prompt = prompt
+    return _run_conversation(
+        store, conv, prompt, background=background, run_id=run_id,
+        sandbox="read-only", mode="review", adapter_override=adapter_override,
     )
 
 
@@ -544,10 +760,14 @@ def cleanup_worktree(
 ) -> dict[str, Any]:
     """Remove an isolated git worktree and optionally delete its temporary branch."""
     conv = refresh_worker_status(store, store.get_conversation(conv_id))
-    if conv.status == "running":
+    if conv.status in IN_PROGRESS:
         raise RuntimeError(f"Worker {conv_id} is still running; check status before cleanup.")
 
     wt_path = Path(conv.worktree_path) if conv.worktree_path else None
+    if wt_path:
+        for active in store.active_runs_at(str(wt_path)):
+            if refresh_worker_status(store, active).status in IN_PROGRESS:
+                raise RuntimeError(f"Conversation {active.conv_id} is still running in this worktree; check status before cleanup.")
     branch_ref = f"refs/heads/{conv.branch_name}" if conv.branch_name else None
     branch_exists = bool(
         branch_ref and _git(store.repo_root, "show-ref", "--verify", "--quiet", branch_ref, check=False).returncode == 0
@@ -604,7 +824,7 @@ def cleanup_worktree(
 
     cleaned = (not wt_path or removed_worktree) and (not delete_branch or not branch_exists or deleted_branch)
     if cleaned:
-        conv.status = "cleaned"
+        conv.cleaned = True
         conv.updated_at = utc_now_iso()
         store.save_conversation(conv)
     return {

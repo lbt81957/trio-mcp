@@ -9,15 +9,16 @@ import sys
 import time
 import tomllib
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 from typer.testing import CliRunner
 
 from trio_mcp import cli, relay, worker
-from trio_mcp.adapters import agy
+from trio_mcp.adapters import agy, claude, codex
 from trio_mcp.adapters.base import AdapterHealth, TurnResult
-from trio_mcp.adapters.process import ProcessResult, build_clean_env, run_cli_subprocess
+from trio_mcp.adapters.process import ProcessResult, build_clean_env, resolve_cli_command, run_cli_subprocess
 from trio_mcp.config import load_roles, resolve_target
 from trio_mcp.mcp_server import mcp
 from trio_mcp.store import ConversationRecord, TrioStore, utc_now_iso
@@ -97,7 +98,7 @@ def wait_for_worker(store, conv_id):
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         conv = relay.refresh_worker_status(store, store.get_conversation(conv_id))
-        if conv.status != "running":
+        if conv.status not in {"queued", "running"}:
             return conv
         time.sleep(0.05)
     worker_log = store.logs_dir / f"{conv_id}.worker.log"
@@ -167,7 +168,7 @@ def test_legacy_sqlite_schema_migrates_without_losing_records(store):
     assert (conv.effort, conv.model, conv.timeout_sec, conv.base_sha) == (None, None, None, None)
     result = relay.reply_peer(store, conv_id="old", message="Continue", adapter_override=FakeAdapter())
     assert result.conversation.effort == "medium"
-    assert result.conversation.timeout_sec == 300
+    assert result.conversation.timeout_sec == 600
     reopened = TrioStore(store.repo_root)
     assert reopened.get_conversation("old").turn_count == 2
     assert reopened.get_revise_count("legacy-hash") == 1
@@ -219,7 +220,7 @@ def test_sync_dispatch_diff_includes_committed_worker_changes(store):
     assert conv.base_sha == git(store.repo_root, "rev-parse", "HEAD").stdout.strip()
     assert conv.cwd == conv.worktree_path
     assert Path(conv.cwd).parent == store.worktrees_dir
-    assert conv.status == "active"
+    assert conv.status == "done"
     assert adapter.calls[0]["sandbox"] == "workspace-write"
     assert git(Path(conv.cwd), "status", "--porcelain").stdout == ""
     assert git(store.repo_root, "status", "--porcelain").stdout == ""
@@ -274,22 +275,25 @@ def test_cleanup_protects_worktree_and_branch(store, dirty, committed):
         assert result["ahead_commits"] == int(committed)
         assert "force=True" in result["hint"]
         assert Path(conv.cwd).is_dir()
-        assert store.get_conversation(conv.conv_id).status == "active"
+        assert store.get_conversation(conv.conv_id).status == "done"
         result = relay.cleanup_worktree(store, conv.conv_id, force=True)
     assert result["cleaned"] and result["removed_worktree"] and result["deleted_branch"]
     assert not Path(conv.cwd).exists()
     assert git(store.repo_root, "show-ref", "--verify", f"refs/heads/{conv.branch_name}", check=False).returncode
-    assert store.get_conversation(conv.conv_id).status == "cleaned"
+    assert store.get_conversation(conv.conv_id).cleaned
 
 
 @pytest.mark.parametrize(
     "response,verdict",
     [
-        ("Here are my findings.\nVerdict: **pAsS**", "PASS"),
-        ("# __\x60revise\x60__\nPASS after edits", "REVISE"),
-        ("Bypass these notes.\n### \x60PASS\x60", "PASS"),
-        ("This surpassed expectations.", "REVISE"),
-        ("", "REVISE"),
+        ("Here are my findings.\nVerdict: PASS", "PASS"),
+        ("\n \n  **REVISE**\nPASS after edits", "REVISE"),
+        ("\nPASS: details", "PASS"),
+        ("Findings\nPASS after edits", "UNKNOWN"),
+        ("Bypass these notes.\n### \x60PASS\x60", "UNKNOWN"),
+        ("PASSABLE", "UNKNOWN"),
+        ("Verdict: PASS or REVISE", "UNKNOWN"),
+        ("", "UNKNOWN"),
     ],
 )
 def test_parse_review_verdict(response, verdict):
@@ -313,7 +317,7 @@ def test_review_escalates_after_two_revisions_of_same_target(store, target_workt
     second = relay.review_diff(store, target_conv_id=target_id, adapter_override=reviewer)
     assert second.diff_excerpt != first.diff_excerpt
     assert second.revise_count == 2 and "human judgment" in second.escalation_advisory
-    reviewer.response = "Verdict: \x60PASS\x60"
+    reviewer.response = "Verdict: PASS"
     assert relay.review_diff(store, target_conv_id=target_id, adapter_override=reviewer).revise_count == 0
     reviewer.response = "REVISE"
     assert relay.review_diff(store, target_conv_id=target_id, adapter_override=reviewer).revise_count == 1
@@ -359,7 +363,7 @@ def test_worker_and_orphan_pid_detection(store):
     )
     save_running(store, "wrk_good", pid=os.getpid())
     assert worker.run_background_job(store.repo_root, "wrk_good", job_file, adapter_override=FakeAdapter()) == 0
-    assert store.get_conversation("wrk_good").status == "active"
+    assert store.get_conversation("wrk_good").status == "done"
 
     # Spawn a short-lived process, wait for it to exit, then verify orphan detection marks it failed.
     dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
@@ -370,17 +374,154 @@ def test_worker_and_orphan_pid_detection(store):
     assert "orphaned" in (refreshed.error or "").lower()
 
 
+@pytest.fixture
+def detached_worker(monkeypatch):
+    jobs = {}
+
+    def launch(argv, **kwargs):
+        assert argv[:4] == [sys.executable, "-P", "-m", "trio_mcp.worker"]
+        if os.name == "nt":
+            assert kwargs["creationflags"] == subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+        else:
+            assert kwargs["start_new_session"]
+        conv_id = argv[-2]
+        job_file = Path(argv[-1])
+        tmp = Path(argv[-3]) / ".trio" / "tmp" / conv_id
+        assert tmp.is_dir()
+        assert all(kwargs["env"][name] == str(tmp) for name in ("TMP", "TEMP", "TMPDIR"))
+        jobs[conv_id] = job_file
+        return SimpleNamespace(pid=os.getpid())
+
+    subprocess_stub = SimpleNamespace(**vars(subprocess))
+    subprocess_stub.Popen = launch
+    monkeypatch.setattr(relay, "subprocess", subprocess_stub)
+    return jobs
+
+
+def test_background_ask_runs_read_only_with_timeout(store, detached_worker):
+    adapter = FakeAdapter("claude")
+    out = relay.ask_peer(store, prompt="Read this", to="claude", background=True, timeout_sec=420)
+    conv = out.conversation
+    assert (conv.status, conv.pid, out.turn) == ("queued", os.getpid(), None)
+    job = detached_worker[conv.conv_id]
+    payload = json.loads(job.read_text(encoding="utf-8"))
+    assert (payload["sandbox"], payload["timeout_sec"], payload["run_id"]) == ("read-only", 420, conv.run_id)
+
+    assert worker.run_background_job(store.repo_root, conv.conv_id, job, adapter_override=adapter) == 0
+    done = store.get_conversation(conv.conv_id)
+    assert (done.status, done.remote_session_id, done.last_response) == ("done", "claude-session", adapter.response)
+    assert adapter.calls[0]["sandbox"] == "read-only"
+    assert adapter.calls[0]["timeout_sec"] == 420
+
+
+@pytest.mark.parametrize("mode,sandbox", [("ask", "read-only"), ("dispatch", "workspace-write")])
+def test_background_reply_resumes_session(store, detached_worker, mode, sandbox):
+    adapter = FakeAdapter("codex")
+    start = relay.ask_peer if mode == "ask" else relay.dispatch_peer
+    first = start(store, prompt="Start", timeout_sec=40, adapter_override=adapter).conversation
+    launched = relay.reply_peer(store, conv_id=first.conv_id, message="Continue", background=True).conversation
+    assert (launched.mode, launched.status, launched.turn_count) == (mode, "queued", 1)
+    with pytest.raises(RuntimeError, match="still running"):
+        relay.reply_peer(store, conv_id=first.conv_id, message="Wait", background=True)
+
+    job = detached_worker[first.conv_id]
+    assert worker.run_background_job(store.repo_root, first.conv_id, job, adapter_override=adapter) == 0
+    assert adapter.calls[-1]["session_id"] == first.remote_session_id
+    assert adapter.calls[-1]["sandbox"] == sandbox
+    assert adapter.calls[-1]["timeout_sec"] == 40
+    done = store.get_conversation(first.conv_id)
+    assert (done.mode, done.status, done.turn_count, done.run_id) == (mode, "done", 2, launched.run_id)
+
+
+def test_background_review_persists_verdict_and_revision_count(store, detached_worker):
+    target = relay.dispatch_peer(store, prompt="Edit", adapter_override=FakeAdapter(edit=commit_edit)).conversation
+    for verdict, count in (("REVISE", 1), ("REVISE", 2), ("PASS", 0)):
+        adapter = FakeAdapter(response=f"Verdict: **{verdict}**")
+        launched = relay.review_diff(store, target_conv_id=target.conv_id, background=True).conversation
+        assert launched.status == "queued" and launched.verdict is None
+        job = detached_worker[launched.conv_id]
+        assert worker.run_background_job(store.repo_root, launched.conv_id, job, adapter_override=adapter) == 0
+        done = store.get_conversation(launched.conv_id)
+        assert (done.status, done.verdict, done.revise_count, done.last_response) == (
+            "done", verdict, count, adapter.response,
+        )
+        assert bool(done.escalation_advisory) == (count == 2)
+        assert "+committed worker edit" in done.diff_excerpt
+        assert adapter.calls[0]["sandbox"] == "read-only"
+    assert store.get_revise_count(target.conv_id) == 0
+
+
+def test_status_waits_for_completion_and_tails_latest_log(store, detached_worker, monkeypatch):
+    repo_path = str(store.repo_root)
+    asked = mcp_call("trio_ask", prompt="Read this", repo_path=repo_path, background=True, timeout_sec=420)
+    assert (asked["ok"], asked["status"], asked["pid"]) == (True, "queued", os.getpid())
+    conv_id = asked["conv_id"]
+    job = detached_worker[conv_id]
+    clock = 0
+    lines = [f"line {i}\n" for i in range(20)]
+
+    def write_logs(cwd):
+        run_id = store.get_conversation(conv_id).run_id
+        (store.logs_dir / f"{run_id}.stdout.log").write_text("".join(lines), encoding="utf-8")
+        (store.logs_dir / f"{run_id}.stderr.log").touch()
+
+    def sleep(seconds):
+        nonlocal clock
+        clock += seconds
+        assert worker.run_background_job(
+            store.repo_root, conv_id, job, adapter_override=FakeAdapter("agy", edit=write_logs)
+        ) == 0
+
+    monkeypatch.setattr(relay, "time", SimpleNamespace(monotonic=lambda: clock, sleep=sleep))
+    status = mcp_call("trio_status", conv_id=conv_id, repo_path=repo_path, wait_sec=2, tail_lines=10)
+    assert clock == 1
+    assert status["status"] == "done"
+    assert status["log_tail"].splitlines()[-1] == f'DONE {status["updated_at"]}'
+    assert status["timeout_sec"] == 420
+
+
+@pytest.mark.parametrize("requested,expected", [(-1, 0), (2, 2), (600, 600), (999, 600)])
+def test_wait_for_conversation_bounds_elapsed_time(store, monkeypatch, requested, expected):
+    conv = save_running(store, "wrk_wait")
+    intervals = []
+    monkeypatch.setattr(relay, "time", SimpleNamespace(monotonic=lambda: sum(intervals), sleep=intervals.append))
+    assert relay.wait_for_conversation(store, conv.conv_id, requested).status == "running"
+    assert intervals == [1] * expected
+
+
+def test_claude_read_only_cli_arguments(tmp_path):
+    with (
+        patch.object(claude, "resolve_cli_command", return_value=(["claude"], "claude")) as resolve,
+        patch.object(
+            claude, "run_cli_subprocess",
+            return_value=ProcessResult(returncode=0, stdout='{"result":"ok"}', stderr="", duration_sec=0),
+        ),
+    ):
+        turn = claude.ClaudeAdapter().run_turn(prompt="Read this", cwd=tmp_path, logs_dir=tmp_path, run_id="test")
+    assert turn.ok
+    resolve.assert_called_once_with(
+        "claude",
+        [
+            "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+            "--permission-mode", "dontAsk",
+            "--tools", "Read,Grep,Glob", "--allowedTools", "Read,Grep,Glob", "--effort", "high",
+        ],
+    )
+
+
 def test_process_timeout_and_missing_cwd(tmp_path):
     missing = run_cli_subprocess(argv=[sys.executable, "-c", "pass"], cwd=tmp_path / "nope", timeout_sec=5)
     assert missing.returncode == -1
+    assert not missing.timed_out
     assert "does not exist" in missing.stderr
 
     timed_out = run_cli_subprocess(
-        argv=[sys.executable, "-c", "import time; time.sleep(10)"],
+        argv=[sys.executable, "-c", "import time; print('partial output', flush=True); time.sleep(10)"],
         cwd=tmp_path,
         timeout_sec=1,
     )
     assert timed_out.returncode == -1
+    assert timed_out.timed_out and timed_out.stdout.strip() == "partial output"
     assert "timed out" in timed_out.stderr.lower()
 
 
@@ -390,6 +531,7 @@ def test_mcp_server_tools_and_structured_errors(store):
         "trio_roles",
         "trio_ask",
         "trio_reply",
+        "trio_retry",
         "trio_dispatch",
         "trio_review",
         "trio_status",
@@ -413,6 +555,314 @@ def test_mcp_server_tools_and_structured_errors(store):
     assert detail["last_response"] == "MCP_OK"
 
 
+@pytest.mark.parametrize("final,verdict", [("REVISE\nConcrete issue.", "REVISE"), ("Findings\nPASS later.", "UNKNOWN")])
+def test_review_uses_only_final_codex_message(store, final, verdict):
+    (store.repo_root / "tracked.txt").write_text("edited\n", encoding="utf-8")
+    stdout = "\n".join(
+        json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": message}})
+        for message in ["PASS: I'll compare the changes.", final]
+    )
+    with (
+        patch.object(codex, "resolve_cli_command", return_value=(["codex"], "codex")),
+        patch.object(codex, "run_cli_subprocess", return_value=ProcessResult(0, stdout, "", 0)) as run,
+    ):
+        result = mcp_call("trio_review", repo_path=str(store.repo_root))
+    assert (result["verdict"], result["response"]) == (verdict, final)
+    assert run.call_args.kwargs["stdin_text"].endswith(
+        "End your FINAL message with a first line of exactly PASS or REVISE."
+    )
+    saved = store.get_conversation(result["conv_id"])
+    assert saved.verdict == verdict
+    assert store.response_path(saved.conv_id).read_text(encoding="utf-8") == final
+
+
+@pytest.mark.parametrize("status,verdict", [("SUCCESS", "REVISE"), ("ERROR", "UNKNOWN")])
+def test_agy_review_uses_the_final_response_step(store, status, verdict):
+    (store.repo_root / "tracked.txt").write_text("edited\n", encoding="utf-8")
+    events = [
+        {"event": "step_update", "step_update": {
+            "step_type": "agent_response", "step_index": index, "text_delta": message,
+        }}
+        for index, message in enumerate(["PASS: I'll compare.", "REVISE\nConcrete issue."])
+    ]
+    events.append({"event": "result", "result": {
+        "status": status, "response": "PASS: I'll compare.\n\nREVISE\nConcrete issue.",
+    }})
+    stdout = "\n".join(json.dumps(event) for event in events)
+    with (
+        patch.object(agy, "_find_agy_binary", return_value="agy"),
+        patch.object(agy, "run_cli_subprocess", return_value=ProcessResult(0, stdout, "", 0)),
+    ):
+        result = relay.review_diff(store, to="agy")
+    assert result.verdict == verdict
+
+
+def test_unknown_review_preserves_prior_revisions_and_empty_diff_has_no_verdict(store):
+    key = f"{store.repo_root}:HEAD"
+    store.record_review_outcome(key, "REVISE")
+    empty = relay.review_diff(store, adapter_override=FakeAdapter())
+    assert (empty.verdict, empty.revise_count) == ("UNKNOWN", 1)
+    (store.repo_root / "tracked.txt").write_text("edited\n", encoding="utf-8")
+    unknown = relay.review_diff(store, adapter_override=FakeAdapter(response="Cannot verify."))
+    assert (unknown.verdict, unknown.revise_count) == ("UNKNOWN", 1)
+    assert store.get_revise_count(key) == 1
+
+
+def test_role_timeouts_on_normal_entry_points(store):
+    adapter = FakeAdapter()
+    (store.repo_root / "tracked.txt").write_text("edited\n", encoding="utf-8")
+    relay.ask_peer(store, prompt="Strategize", adapter_override=adapter)
+    relay.ask_peer(store, prompt="Design", role="architect", adapter_override=adapter)
+    relay.dispatch_peer(store, prompt="Build", use_worktree=False, adapter_override=adapter)
+    relay.review_diff(store, adapter_override=adapter)
+    assert [call["timeout_sec"] for call in adapter.calls] == [600, 1800, 1800, 1800]
+    (store.trio_dir / "roles.toml").write_text("[roles.reviewer]\ntimeout_sec = 72\n", encoding="utf-8")
+    relay.review_diff(store, adapter_override=adapter)
+    assert adapter.calls[-1]["timeout_sec"] == 72
+    relay.review_diff(store, timeout_sec=95, adapter_override=adapter)
+    assert adapter.calls[-1]["timeout_sec"] == 95
+
+
+@pytest.mark.parametrize(
+    "module,adapter_type,events,expected",
+    [
+        (codex, codex.CodexAdapter, [
+            {"type": "thread.started", "thread_id": "remote"},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "First"}},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "Second"}},
+        ], "First\n\nSecond"),
+        (claude, claude.ClaudeAdapter, [
+            {"type": "system", "session_id": "remote"},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "First"}]}},
+            {"type": "stream_event", "event": {"delta": {"type": "text_delta", "text": "Second"}}},
+        ], "First\n\nSecond"),
+        (agy, agy.AgyAdapter, [
+            {"event": "init", "conversation_id": "remote"},
+            {"event": "step_update", "step_update": {"step_index": 1, "step_type": "agent_response", "text_delta": "First"}},
+            {"event": "step_update", "step_update": {"step_index": 2, "step_type": "tool", "text_delta": "Ignore"}},
+            {"event": "step_update", "step_update": {"step_index": 3, "step_type": "agent_response", "text_delta": "Sec"}},
+            {"event": "step_update", "step_update": {"step_index": 3, "step_type": "agent_response", "text_delta": "ond"}},
+        ], "First\n\nSecond"),
+    ],
+)
+def test_timeout_persists_emitted_agent_output(store, module, adapter_type, events, expected):
+    stdout = "\n".join(json.dumps(event) for event in events) + '\n{"unfinished"'
+    binary = "_find_agy_binary" if module is agy else "resolve_cli_command"
+    with (
+        patch.object(module, binary, return_value="agy" if module is agy else (["cli"], "cli")),
+        patch.object(module, "run_cli_subprocess", return_value=ProcessResult(-1, stdout, "", 1, timed_out=True)),
+    ):
+        out = relay.ask_peer(store, prompt="Original", timeout_sec=1, adapter_override=adapter_type())
+    conv = store.get_conversation(out.conversation.conv_id)
+    assert (conv.status, conv.last_response, conv.remote_session_id, conv.resumable) == ("timeout", expected, "remote", True)
+    assert store.response_path(conv.conv_id).read_text(encoding="utf-8") == expected
+
+
+@pytest.mark.parametrize("mode,background", [("ask", False), ("dispatch", True), ("review", False)])
+def test_retry_replays_original_prompt_with_a_fresh_session(store, detached_worker, mode, background):
+    failed_adapter = FakeAdapter()
+    with patch.object(failed_adapter, "run_turn", return_value=TurnResult(
+        adapter_name="codex", ok=False, timed_out=mode == "ask", raw_error="Original failure", session_id="old",
+    )):
+        if mode == "ask":
+            first = relay.ask_peer(store, prompt="First prompt", role="architect", adapter_override=failed_adapter)
+        elif mode == "dispatch":
+            first = relay.dispatch_peer(store, prompt="First prompt", adapter_override=failed_adapter)
+        else:
+            (store.repo_root / "tracked.txt").write_text("edited\n", encoding="utf-8")
+            first = relay.review_diff(store, focus="First prompt", adapter_override=failed_adapter)
+
+    original = first.conversation
+    adapter = FakeAdapter(response="REVISE\nNew finding")
+    with patch("trio_mcp.relay.get_adapter", return_value=adapter):
+        retry = mcp_call(
+            "trio_retry", conv_id=original.conv_id, repo_path=str(store.repo_root),
+            **({} if background else {"background": False, "timeout_sec": 90}),
+        )
+    assert retry["conv_id"] != original.conv_id
+    assert (retry["retry_of"], retry["mode"], retry["role"], retry["cwd"]) == (
+        original.conv_id, mode, original.role, original.cwd,
+    )
+    if background:
+        assert retry["status"] == "queued"
+        with pytest.raises(RuntimeError, match="still running in this worktree"):
+            relay.cleanup_worktree(store, original.conv_id)
+        job = detached_worker[retry["conv_id"]]
+        assert worker.run_background_job(store.repo_root, retry["conv_id"], job, adapter_override=adapter) == 0
+    call = adapter.calls[0]
+    assert call["session_id"] is None and str(call["cwd"]) == original.cwd
+    assert call["timeout_sec"] == (original.timeout_sec if background else 90)
+    assert "First prompt" in call["prompt"]
+    assert call["sandbox"] == ("workspace-write" if mode == "dispatch" else "read-only")
+    done = store.get_conversation(retry["conv_id"])
+    assert done.status == "done" and done.retry_of == original.conv_id
+    if mode == "review":
+        assert done.verdict == "REVISE" and done.revise_count == 1
+    assert store.get_conversation(original.conv_id).error == "Original failure"
+    rejected = mcp_call("trio_retry", conv_id=done.conv_id, repo_path=str(store.repo_root))
+    assert rejected["error_code"] == "invalid_argument"
+
+
+def test_status_returns_compact_rows_and_optional_full_response_and_diff(store):
+    text = "REVISE\n" + "x" * 400
+    (store.repo_root / "tracked.txt").write_text("edited\n", encoding="utf-8")
+    review = relay.review_diff(store, adapter_override=FakeAdapter(response=text)).conversation
+    args = {"repo_path": str(store.repo_root), "conv_id": review.conv_id}
+    detail = mcp_call("trio_status", **args)
+    assert detail["last_response"] == text[:300] and detail["resumable"] is True
+    assert "diff_stat" not in detail and "diff_excerpt" not in detail
+    assert Path(detail["response_path"]) == store.trio_dir / "responses" / f"{review.conv_id}.md"
+    assert Path(detail["response_path"]).read_text(encoding="utf-8") == text
+    full = mcp_call("trio_status", **args, full=True, include_diff=True)
+    assert full["last_response"] == text and "+edited" in full["diff_excerpt"] and full["diff_stat"]
+    listing = mcp_call("trio_status", repo_path=args["repo_path"], full=True, include_diff=True)
+    assert listing["conversations"] == [{
+        "conv_id": review.conv_id, "harness": "codex", "role": "reviewer", "mode": "review",
+        "status": "done", "verdict": "REVISE", "updated_at": review.updated_at, "last_summary": text[:200],
+    }]
+
+
+def test_legacy_statuses_are_normalized_on_read(store):
+    for conv_id, status, error in [
+        ("legacy_active", "active", None),
+        ("legacy_cleaned", "cleaned", None),
+        ("legacy_timeout", "failed", "codex exited -1: [trio-mcp] Process timed out after 60s"),
+    ]:
+        conv = save_running(store, conv_id)
+        with sqlite3.connect(store.db_path) as conn:
+            conn.execute(
+                "UPDATE conversations SET status=?, error=?, remote_session_id='saved', last_response='old output' WHERE conv_id=?",
+                (status, error, conv.conv_id),
+            )
+    args = {"repo_path": str(store.repo_root)}
+    active = mcp_call("trio_status", conv_id="legacy_active", **args)
+    assert active["status"] == "done" and active["resumable"]
+    assert Path(active["response_path"]).read_text(encoding="utf-8") == "old output"
+    cleaned = mcp_call("trio_status", conv_id="legacy_cleaned", **args)
+    assert cleaned["status"] == "done" and not cleaned["resumable"]
+    assert mcp_call("trio_status", conv_id="legacy_timeout", **args)["status"] == "timeout"
+
+
+@pytest.mark.parametrize("status", ["done", "failed", "timeout"])
+def test_worker_updates_job_log_and_cleans_temp(store, detached_worker, status):
+    conv = relay.dispatch_peer(store, prompt="Build", background=True, use_worktree=False).conversation
+    job = detached_worker[conv.conv_id]
+    detail = mcp_call("trio_status", conv_id=conv.conv_id, repo_path=str(store.repo_root))
+    assert detail["status"] == "queued" and not detail["resumable"]
+    assert not Path(detail["response_path"]).exists()
+    assert json.loads(job.read_text(encoding="utf-8"))["status"] == "queued"
+    temp = store.trio_dir / "tmp" / conv.conv_id
+
+    def run_turn(**kwargs):
+        assert store.get_conversation(conv.conv_id).status == "running"
+        assert json.loads(job.read_text(encoding="utf-8"))["status"] == "running"
+        assert kwargs["extra_env"] == {name: str(temp) for name in ("TMP", "TEMP", "TMPDIR")}
+        assert temp.is_dir()
+        (temp / "scratch.txt").write_text("worker scratch", encoding="utf-8")
+        return TurnResult(
+            adapter_name="codex", ok=status == "done", timed_out=status == "timeout",
+            response_text="Agent output", raw_error=None if status == "done" else "first error\nsecond line",
+        )
+
+    rc = worker.run_background_job(store.repo_root, conv.conv_id, job, adapter_override=SimpleNamespace(
+        name="codex", run_turn=run_turn,
+    ))
+    assert rc == (0 if status == "done" else 1)
+    final = store.get_conversation(conv.conv_id)
+    assert final.status == status and final.last_response == "Agent output" and not temp.exists()
+    assert Path(detail["response_path"]).read_text(encoding="utf-8") == "Agent output"
+    payload = json.loads(job.read_text(encoding="utf-8"))
+    assert (payload["status"], payload["finished_at"]) == (status, final.updated_at)
+    line = (store.logs_dir / f"{conv.conv_id}.worker.log").read_text(encoding="utf-8").splitlines()[-1]
+    assert line == (f"DONE {final.updated_at}" if status == "done" else f"FAILED {final.updated_at} first error second line")
+
+
+def test_worker_temp_cleanup_failure_is_logged(store, caplog):
+    with patch.object(relay.shutil, "rmtree", side_effect=PermissionError("locked")):
+        result = relay.dispatch_peer(store, prompt="Build", use_worktree=False, adapter_override=FakeAdapter())
+    assert result.conversation.status == "done"
+    assert "Could not remove worker temporary directory" in caplog.text and "locked" in caplog.text
+
+
+def test_detached_worker_passes_temp_to_the_cli_and_publishes_completion(store, tmp_path, monkeypatch):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "stub_codex.py"
+    stub.write_text(
+        "import json, os, pathlib\n"
+        "temp = pathlib.Path(os.environ['TEMP'])\n"
+        "(temp / 'stub-scratch').touch()\n"
+        "text = json.dumps([os.environ[k] for k in ('TMP', 'TEMP', 'TMPDIR')])\n"
+        "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': text}}))\n",
+        encoding="utf-8",
+    )
+    if os.name == "nt":
+        (bin_dir / "codex.cmd").write_text(f'@"{sys.executable}" "{stub}"\n', encoding="utf-8")
+    else:
+        command = bin_dir / "codex"
+        command.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(stub))}\n", encoding="utf-8")
+        command.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
+
+    launch = relay.dispatch_peer(store, prompt="Run the stub", background=True, use_worktree=False).conversation
+    conv = wait_for_worker(store, launch.conv_id)
+    assert conv.status == "done", conv.error
+    temp = store.tmp_dir / conv.conv_id
+    assert json.loads(conv.last_response) == [str(temp)] * 3
+    assert not temp.exists()
+    assert store.response_path(conv.conv_id).read_text(encoding="utf-8") == conv.last_response
+    log = store.logs_dir / f"{conv.conv_id}.worker.log"
+    assert log.read_text(encoding="utf-8").splitlines()[-1] == f"DONE {conv.updated_at}"
+
+
+def test_retry_can_recover_a_legacy_background_prompt(store):
+    conv = save_running(store, "wrk_legacy")
+    store.fail_running_worker(conv.conv_id, None, "failed")
+    job = store.logs_dir / f"{conv.conv_id}.job.json"
+    job.write_text(json.dumps({"prompt": "Recover me"}), encoding="utf-8")
+    adapter = FakeAdapter()
+    retry = relay.retry_peer(store, conv_id=conv.conv_id, background=False, adapter_override=adapter)
+    assert retry.conversation.retry_of == conv.conv_id
+    assert adapter.calls[0]["prompt"] == "Recover me"
+
+
+def test_mcp_windows_write_opt_in_per_call_and_per_harness(store, isolated_home):
+    args = {"repo_path": str(store.repo_root), "prompt": "Build", "background": False, "worktree": False}
+    adapter = FakeAdapter("agy")
+    with patch.object(relay.os, "name", "nt"), patch("trio_mcp.relay.get_adapter", return_value=adapter):
+        assert mcp_call("trio_dispatch", **args, to="agy")["error_code"] == "permission_denied"
+        assert mcp_call("trio_dispatch", **args, to="agy", allow_unsandboxed_write=True)["ok"]
+        settings = '[harnesses.agy]\nallow_unsandboxed_write = true\n'
+        global_config = isolated_home / ".trio-mcp"
+        global_config.mkdir()
+        (global_config / "roles.toml").write_text(settings, encoding="utf-8")
+        assert mcp_call("trio_dispatch", **args, to="agy")["error_code"] == "permission_denied"
+        (store.trio_dir / "roles.toml").write_text(settings, encoding="utf-8")
+        assert mcp_call("trio_dispatch", **args, to="agy")["ok"]
+        assert mcp_call("trio_dispatch", **args, to="claude")["error_code"] == "permission_denied"
+    assert [call["sandbox"] for call in adapter.calls] == ["workspace-write", "workspace-write"]
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_repository_context_is_prepended_to_ask_dispatch_and_review(store, detached_worker, background):
+    store.init_workspace()
+    (store.trio_dir / "context.md").write_text("Repository-specific instructions.", encoding="utf-8")
+    (store.repo_root / "tracked.txt").write_text("edited\n", encoding="utf-8")
+    adapter = FakeAdapter(response="PASS")
+    ask = relay.ask_peer(store, prompt="Ask text", background=background, adapter_override=adapter)
+    dispatch = relay.dispatch_peer(store, prompt="Dispatch text", background=background, adapter_override=adapter)
+    review = relay.review_diff(store, focus="Review text", background=background, adapter_override=adapter)
+    if background:
+        for run in (ask, dispatch, review):
+            conv_id = run.conversation.conv_id
+            assert worker.run_background_job(store.repo_root, conv_id, detached_worker[conv_id], adapter_override=adapter) == 0
+    for call, request in zip(adapter.calls, ("Ask text", "Dispatch text", "Review text"), strict=True):
+        assert call["prompt"].startswith("Repository context (auto-included)\n\nRepository-specific instructions.")
+        assert request in call["prompt"]
+    assert Path(ask.conversation.cwd).parent == store.scratch_ctx_dir
+    assert Path(dispatch.conversation.cwd).parent == store.worktrees_dir
+
+
 def test_cleanup_succeeds_after_worker_branch_merged_into_main(store):
     conv = relay.dispatch_peer(store, prompt="Edit", adapter_override=FakeAdapter(edit=commit_edit)).conversation
     blocked = relay.cleanup_worktree(store, conv.conv_id)
@@ -421,6 +871,37 @@ def test_cleanup_succeeds_after_worker_branch_merged_into_main(store):
     git(store.repo_root, "merge", "--ff-only", conv.branch_name)
     cleaned = relay.cleanup_worktree(store, conv.conv_id)
     assert cleaned["cleaned"] and cleaned["removed_worktree"] and cleaned["deleted_branch"]
-    assert store.get_conversation(conv.conv_id).status == "cleaned"
+    final = store.get_conversation(conv.conv_id)
+    assert final.status == "done" and final.cleaned and not final.resumable
+
+
+def test_resolve_cli_command_unwraps_npm_cmd_shim_on_windows(tmp_path, monkeypatch):
+    node_exe = tmp_path / "node.exe"
+    node_exe.write_text("", encoding="utf-8")
+    js_entry = tmp_path / "node_modules" / "@openai" / "codex" / "bin" / "codex.js"
+    js_entry.parent.mkdir(parents=True)
+    js_entry.write_text("// entry\n", encoding="utf-8")
+
+    npm_cmd = tmp_path / "codex.CMD"
+    npm_cmd.write_text(
+        '@ECHO off\r\n"%_prog%"  "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n',
+        encoding="utf-8",
+    )
+    plain_cmd = tmp_path / "plain.cmd"
+    plain_cmd.write_text("@echo off\r\necho plain %*\r\n", encoding="utf-8")
+
+    monkeypatch.setattr("trio_mcp.adapters.process.os.name", "nt")
+    monkeypatch.setattr(
+        "trio_mcp.adapters.process.shutil.which",
+        lambda name: str(npm_cmd) if name == "codex" else (str(plain_cmd) if name == "plain" else None),
+    )
+
+    argv, resolved = resolve_cli_command("codex", ["exec", "-"])
+    assert argv == [str(node_exe), str(js_entry.resolve()), "exec", "-"]
+    assert resolved == str(js_entry.resolve())
+
+    plain_argv, plain_resolved = resolve_cli_command("plain", ["--flag"])
+    assert plain_argv == ["cmd.exe", "/c", str(plain_cmd), "--flag"]
+    assert plain_resolved == str(plain_cmd)
 
 
