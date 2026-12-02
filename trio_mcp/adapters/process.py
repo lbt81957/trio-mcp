@@ -148,6 +148,7 @@ def run_cli_subprocess(
     logs_dir: Path | None = None,
     run_id: str | None = None,
     extra_env: dict[str, str] | None = None,
+    strip_env_prefixes: tuple[str, ...] = (),
 ) -> ProcessResult:
     """Run a CLI subprocess with stdin prompt passing and separated stdout/stderr logs."""
     start = time.monotonic()
@@ -173,7 +174,10 @@ def run_cli_subprocess(
                     stdin=stdin_file,
                     stdout=stdout_file,
                     stderr=stderr_file,
-                    env=build_clean_env(extra_env),
+                    env={
+                        key: value for key, value in build_clean_env(extra_env).items()
+                        if not key.upper().startswith(strip_env_prefixes)
+                    },
                     start_new_session=os.name != "nt",
                 )
             except OSError as exc:

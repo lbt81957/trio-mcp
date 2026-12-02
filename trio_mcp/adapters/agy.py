@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import os
 import shutil
+from contextlib import ExitStack
 from pathlib import Path
 
 from trio_mcp.adapters.base import AdapterHealth, TurnResult
 from trio_mcp.adapters.process import run_cli_subprocess
+from trio_mcp.workspace import temporary_workspace
 
 
 def _find_agy_binary() -> str | None:
@@ -44,6 +46,27 @@ def _parse_agy_output(stdout: str) -> tuple[dict, str | None, list[str]]:
         elif "response" in event:
             result = event
     return result, result.get("conversation_id") or session_id, ["".join(parts) for parts in messages.values()]
+
+
+def _prepare_read_only_workspace(path: Path) -> Path:
+    # Antigravity discovers parent workspace customizations up to the nearest Git root.
+    # A minimal empty Git root isolates that lookup even when TEMP is inside a checkout.
+    path.mkdir(parents=True, exist_ok=True)
+    git_dir = path / ".git"
+    if path.resolve() != path or any(entry != git_dir for entry in path.iterdir()) or git_dir.resolve() != git_dir:
+        raise RuntimeError(f"Antigravity read-only workspace is not isolated: {path}")
+    git_dir.mkdir(exist_ok=True)
+    contents = {"HEAD", "objects", "refs"}
+    if any(entry.name not in contents or entry.resolve() != entry for entry in git_dir.iterdir()):
+        raise RuntimeError(f"Antigravity read-only workspace has unexpected Git state: {path}")
+    for directory in ("objects", "refs"):
+        (git_dir / directory).mkdir(exist_ok=True)
+    head = git_dir / "HEAD"
+    if not head.exists():
+        head.write_text("ref: refs/heads/main\n", encoding="utf-8")
+    elif head.read_text(encoding="utf-8") != "ref: refs/heads/main\n":
+        raise RuntimeError(f"Antigravity read-only workspace has an unexpected Git HEAD: {path}")
+    return path
 
 
 class AgyAdapter:
@@ -88,6 +111,8 @@ class AgyAdapter:
         run_id: str,
         timeout_sec: int = 300,
         extra_env: dict[str, str] | None = None,
+        safe_workspace: Path | None = None,
+        restricted_tools: bool = False,
     ) -> TurnResult:
         """Run or resume an Antigravity CLI turn without entering plan artifact mode."""
         bin_path = _find_agy_binary()
@@ -99,21 +124,29 @@ class AgyAdapter:
             )
 
         args = ["--output-format", "stream-json"]
-        if sandbox == "read-only":
+        read_only = sandbox == "read-only"
+        restricted = read_only and restricted_tools
+        if read_only:
             args.append("--sandbox")
         if effort:
             args.extend(["--effort", effort])
         if model:
             args.extend(["--model", model])
-        if session_id:
+        if session_id and (not restricted or (safe_workspace is not None and safe_workspace.is_dir())):
             args.extend(["--resume", session_id])
 
-        local_spill = None
-        try:
+        with ExitStack() as resources:
+            launch_cwd = cwd
+            if restricted:
+                if safe_workspace is None:
+                    safe_workspace = resources.enter_context(temporary_workspace("trio-agy-"))
+                launch_cwd = _prepare_read_only_workspace(safe_workspace)
+                prompt = f"Read files using absolute paths under {cwd.resolve()}.\n\n{prompt}"
             effective_prompt = prompt
+            spill_path = None
             if len(prompt) > 6000 and cwd.is_dir():
                 scratch_root = logs_dir.resolve().parent / "scratch_ctx"
-                if (cwd / ".git").exists() and not cwd.resolve().is_relative_to(scratch_root):
+                if read_only or ((cwd / ".git").exists() and not cwd.resolve().is_relative_to(scratch_root)):
                     logs_dir.mkdir(parents=True, exist_ok=True)
                     spill_path = logs_dir / f"{run_id}.prompt.txt"
                     spill_path.write_text(prompt, encoding="utf-8")
@@ -124,22 +157,30 @@ class AgyAdapter:
                     except FileExistsError:
                         spill_path = cwd / f".trio_prompt_{run_id}.txt"
                         spill_file = spill_path.open("x", encoding="utf-8")
-                    local_spill = spill_path
+                    resources.callback(spill_path.unlink, missing_ok=True)
                     with spill_file:
                         spill_file.write(prompt)
                 effective_prompt = f'Read and follow the full instructions in "{spill_path.resolve()}".'
 
+            if restricted:
+                permissions = {
+                    "deny": ["write_file(*)", "command(*)", "mcp(*)", "execute_url(*)"],
+                    "allow": [f"read_file({cwd.resolve().as_posix()})"],
+                }
+                if spill_path is not None:
+                    permissions["allow"].append(f"read_file({spill_path.resolve().as_posix()})")
+                settings = {"agentMode": "", "toolPermission": "request-review", "permissions": permissions}
+                args.extend(["--settings", json.dumps(settings), "--disable-slash-commands"])
+
             res = run_cli_subprocess(
                 argv=[bin_path, f"-p={effective_prompt}", *args],
-                cwd=cwd,
+                cwd=launch_cwd,
                 timeout_sec=timeout_sec,
                 logs_dir=logs_dir,
                 run_id=run_id,
                 extra_env=extra_env,
+                strip_env_prefixes=("GIT_",) if restricted else (),
             )
-        finally:
-            if local_spill is not None:
-                local_spill.unlink(missing_ok=True)
 
         payload, parsed_sid, messages = _parse_agy_output(res.stdout)
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
@@ -17,6 +18,18 @@ ConversationStatus = Literal["queued", "running", "done", "failed", "timeout"]
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class AcceptanceResult(BaseModel):
+    cmd: str | list[str]
+    exit_code: int
+    tail: str
+
+
+_DISPATCH_FIELDS = {
+    "snapshot", "snapshot_sha", "snapshot_overlay_hash", "snapshot_skipped_paths", "write_set", "write_mode",
+    "changed_paths", "block_paths", "write_set_violations", "warnings", "acceptance",
+}
 
 
 class ConversationRecord(BaseModel):
@@ -42,6 +55,18 @@ class ConversationRecord(BaseModel):
     review_key: str | None = Field(default=None, exclude=True)
     retry_of: str | None = None
     allow_unsandboxed_write: bool = Field(default=False, exclude=True)
+    snapshot: Literal["head", "working"] | None = None
+    snapshot_sha: str | None = None
+    snapshot_overlay_hash: str | None = None
+    snapshot_skipped_paths: list[str] = Field(default_factory=list)
+    write_set: list[str] | None = None
+    write_mode: Literal["direct", "blocks"] = "direct"
+    changed_paths: list[str] = Field(default_factory=list)
+    block_paths: list[str] = Field(default_factory=list)
+    write_set_violations: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    accept_cmd: str | list[str] | None = Field(default=None, exclude=True)
+    acceptance: AcceptanceResult | None = None
     last_summary: str = ""
     last_response: str = ""
     diff_stat: str = ""
@@ -142,6 +167,7 @@ class TrioStore:
                 ("original_prompt", "TEXT"), ("review_key", "TEXT"), ("retry_of", "TEXT"),
                 ("cleaned", "INTEGER NOT NULL DEFAULT 0"),
                 ("allow_unsandboxed_write", "INTEGER NOT NULL DEFAULT 0"),
+                ("dispatch_details", "TEXT"),
             ):
                 if name not in columns:
                     conn.execute(f"ALTER TABLE conversations ADD COLUMN {name} {kind}")
@@ -167,8 +193,8 @@ class TrioStore:
                     clean_context, turn_count,
                     status, pid, run_id, last_summary, last_response, diff_stat,
                     diff_excerpt, error, verdict, revise_count, escalation_advisory, created_at, updated_at,
-                    original_prompt, review_key, retry_of, cleaned, allow_unsandboxed_write
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    original_prompt, review_key, retry_of, cleaned, allow_unsandboxed_write, dispatch_details
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(conv_id) DO UPDATE SET
                     harness=excluded.harness,
                     role=excluded.role,
@@ -200,7 +226,8 @@ class TrioStore:
                     review_key=excluded.review_key,
                     retry_of=excluded.retry_of,
                     cleaned=excluded.cleaned,
-                    allow_unsandboxed_write=excluded.allow_unsandboxed_write
+                    allow_unsandboxed_write=excluded.allow_unsandboxed_write,
+                    dispatch_details=excluded.dispatch_details
                 WHERE NOT ? OR (conversations.status NOT IN ('queued', 'running', 'cleaned')
                     AND NOT conversations.cleaned AND conversations.turn_count = excluded.turn_count)
                 """,
@@ -237,6 +264,8 @@ class TrioStore:
                     conv.retry_of,
                     conv.cleaned,
                     conv.allow_unsandboxed_write,
+                    json.dumps({**conv.model_dump(include=_DISPATCH_FIELDS), "accept_cmd": conv.accept_cmd})
+                    if conv.mode == "dispatch" else None,
                     start_reply,
                 ),
             )
@@ -281,6 +310,7 @@ class TrioStore:
             escalation_advisory=row["escalation_advisory"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
+            **json.loads(row["dispatch_details"] or "{}"),
         )
 
     def get_conversation(self, conv_id: str) -> ConversationRecord:

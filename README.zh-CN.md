@@ -8,7 +8,7 @@
 [![Claude Code](https://img.shields.io/badge/Claude_Code-claude-D97757?style=flat-square)](https://docs.anthropic.com/en/docs/claude-code)
 [![OpenAI Codex](https://img.shields.io/badge/OpenAI_Codex-codex-10A37F?style=flat-square)](https://developers.openai.com/codex/cli)
 [![Google Antigravity](https://img.shields.io/badge/Antigravity-agy-4285F4?style=flat-square)](https://antigravity.google)
-[![MCP Tools](https://img.shields.io/badge/MCP-stdio_%C2%B7_8_Tools-1F2937?style=flat-square)](#mcp-工具)
+[![MCP Tools](https://img.shields.io/badge/MCP-stdio_%C2%B7_9_Tools-1F2937?style=flat-square)](#mcp-工具)
 [![Python](https://img.shields.io/badge/Python-3.11+-3776AB?style=flat-square)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-6B7280?style=flat-square)](LICENSE)
 
@@ -59,7 +59,7 @@ trio setup-mcp --target all --apply    # 也可以指定 --target claude | codex
 1. `trio_ask(role="strategist")` 在空目录里以只读方式运行 `agy`。它看不到源码，所以需要的背景都要写进 prompt。
 2. `trio_dispatch(role="coder")` 新建 worktree，在后台运行 `codex`，并返回 `wrk_…` ID。
 3. 用 `trio_status(conv_id=..., wait_sec=600)` 等任务结束，再用 `trio_review(target_conv_id=...)` 审查这个 worktree 的 diff。
-4. 你核对 diff，在 worktree 里提交，执行 `git merge trio/<wrk_id>`，最后用 `trio_cleanup` 清理。
+4. 核对 diff 后，用 `trio_apply(conv_id=...)` 把 worker 的改动带回当前工作区。确认改动已保留后，用 `trio_cleanup(force=True)` 清理 worker 的副本。
 
 也可以交给 AI 来装，把这句话发给它：`请阅读 https://github.com/lbt81957/trio-mcp/blob/main/docs/ai-install.md，按 Step 0 到 Step 9 安装、注册并自检 trio-mcp。` 不用 `uv` 时如何用 venv 安装，同一份指南里也有。
 
@@ -69,14 +69,20 @@ trio setup-mcp --target all --apply    # 也可以指定 --target claude | codex
 | :--- | :--- |
 | `trio_ask` | 向搭档发起只读咨询（默认角色 `strategist`）。 |
 | `trio_reply` | 按 `conv_id` 接着聊，也可以让 worker 继续修改。 |
-| `trio_dispatch` | 在独立 worktree 里写代码（默认在后台运行）。 |
-| `trio_review` | 零上下文审查仓库 diff，或用 `target_conv_id` 审查某个 worker 的 worktree。 |
-| `trio_status` | 列出最近的任务，或查看单个任务：`wait_sec`（最长 600）、`tail_lines`、`full`、`include_diff`。 |
+| `trio_dispatch` | 默认在独立 worktree 后台运行，支持 `snapshot`、`write_set`、`write_mode` 和 `accept_cmd`。 |
+| `trio_review` | 审查仓库 diff、`target_conv_id` 对应的 worktree，或用 `files` 和可选的 `baseline_dir` 指定范围。 |
+| `trio_status` | 查看任务与越界路径、宿主机验收结果，支持 `wait_sec`（最长 600）、`tail_lines`、`full` 和 `include_diff`。 |
+| `trio_apply` | 在临时索引中做三方合并，再逐个安装文件。失败时回滚，保留调用方原有的索引。 |
 | `trio_retry` | 用保存的原始 prompt 重跑失败或超时的任务，新 ID 通过 `retry_of` 关联原任务。 |
 | `trio_cleanup` | 清理已完成 worker 的 worktree 和分支。 |
 | `trio_roles` | 查看合并 TOML 覆盖后实际生效的角色配置。 |
 
 任务状态有 `queued`、`running`、`done`、`failed`、`timeout` 五种。查看单个任务时，还会返回 `resumable`（能否续聊）和 `response_path`（完整回复保存成的 Markdown 文件）。任务超时后，agent 已经输出的内容仍会保留。除 `trio_retry` 外，每个工具都有对应的 CLI 命令（`trio ask`、`trio dispatch --bg`、`trio status` 等）。CLI 另外提供 `trio doctor`、`trio setup-mcp` 和 `trio diff <wrk_id>`。
+
+- `snapshot="working"` 带入已跟踪的改动和未被忽略的新文件。未跟踪文件默认预算为 200 MB，跳过的文件列在 `snapshot_skipped_paths`，diff 从快照提交开始算。用 `[dispatch] snapshot_max_mb` 或 `TRIO_SNAPSHOT_MAX_MB` 修改预算。
+- `write_set` 用相对于仓库的 glob 指定建议写入范围，`**` 匹配多层目录。状态会列出越界路径，原地任务会提示范围重叠。
+- `accept_cmd` 或 `[acceptance] cmd` 接收参数数组（如 `["python", "-m", "pytest"]`）或按 shell 引号规则解析的字符串。trio 会在 worker 目录之外查找可执行文件，使用清理后的环境直接运行。验收结束后，状态会记录退出码及最后 50 行输出。
+- 升级 trio 后需重启 MCP 宿主以刷新工具参数。服务端可从 `.trio/roles.toml` 的 `[dispatch] allow_unsandboxed_write`、`[status] include_diff` / `full`，或环境变量 `TRIO_ALLOW_UNSANDBOXED_WRITE`、`TRIO_INCLUDE_DIFF`、`TRIO_FULL` 取默认值。优先级从高到低为显式参数、环境变量、TOML。
 
 ## 角色
 
@@ -94,11 +100,11 @@ trio 不在代码里写死模型 ID，各 CLI 使用你本地已经配置好的�
 
 ## 安全模型
 
-- `ask` 和 `review` 一律只读。只有 `dispatch` 会写文件，默认只写在自己的 worktree 里。
-- 状态都存放在 `<repo>/.trio/`，并自动生成 `.gitignore`（`*`），不会污染 `git status`。每个 worker 的 `TMP`/`TEMP`/`TMPDIR` 指向 `.trio/tmp/<conv_id>/`。
-- 原生 Windows 上，`claude` 和 `agy` 没有 OS 级写沙箱，所以默认拒绝向它们派发写任务，除非你明确放行。单次放行传 `allow_unsandboxed_write=True`（CLI 用 `--allow-unsandboxed-write`）。要对某个 harness 长期放行，在 `.trio/roles.toml` 里写 `[harnesses.<name>] allow_unsandboxed_write = true`。放行后，agent 以你的用户权限运行，可能读写 worktree 之外的文件。
-- worktree 里有未提交的文件或未合入的提交时，`trio_cleanup` 会拒绝删除，除非显式传 `force=True`。
-- trio 只调用本机已安装、已登录的 CLI，不会替你登录，也不会转发凭证。
+- Windows 默认允许 Claude 和 Antigravity 直接写入，并提示缺少系统写沙箱。可设 `allow_unsandboxed_write=False` 或 `[harnesses.<name>] allow_unsandboxed_write = false` 关闭。直接派发保留 harness 的 hooks 和设置。
+- `write_mode="blocks"` 以只读方式运行，禁用工作区的 hooks 和插件，再写入返回的 UTF-8 文件。被 Git 忽略的文件块也会纳入结果并提示，发现调用方并发编辑时会停止整批写入。
+- 派发任务越界时会提示。应用越界补丁需传 `allow_outside=True`，保留的 `.git`、`.trio` 路径和不安全链接仍会被拦截，应用失败时会回滚。
+- 宿主机直接执行验收命令。超时后，Windows 终止 Job Object 中的进程树，POSIX 终止原进程组。另起会话的 POSIX 子进程可能仍在运行。
+- 派发默认使用独立 worktree。trio 将状态和每个 worker 的临时文件存放在 `.trio/`。确认改动已保存后，可用 `force=True` 清理 worktree。
 
 ---
 

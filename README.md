@@ -8,7 +8,7 @@ It uses the CLIs you already have installed and signed in. No API keys, no proxi
 [![Claude Code](https://img.shields.io/badge/Claude_Code-claude-D97757?style=flat-square)](https://docs.anthropic.com/en/docs/claude-code)
 [![OpenAI Codex](https://img.shields.io/badge/OpenAI_Codex-codex-10A37F?style=flat-square)](https://developers.openai.com/codex/cli)
 [![Google Antigravity](https://img.shields.io/badge/Antigravity-agy-4285F4?style=flat-square)](https://antigravity.google)
-[![MCP Tools](https://img.shields.io/badge/MCP-stdio_%C2%B7_8_Tools-1F2937?style=flat-square)](#mcp-tools)
+[![MCP Tools](https://img.shields.io/badge/MCP-stdio_%C2%B7_9_Tools-1F2937?style=flat-square)](#mcp-tools)
 [![Python](https://img.shields.io/badge/Python-3.11+-3776AB?style=flat-square)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-6B7280?style=flat-square)](LICENSE)
 
@@ -59,7 +59,7 @@ What happens:
 1. `trio_ask(role="strategist")` runs `agy` read-only in an empty scratch directory. It can't see your code, so the prompt has to include any context it needs.
 2. `trio_dispatch(role="coder")` starts `codex` in a new worktree in the background and returns a `wrk_…` ID.
 3. `trio_status(conv_id=..., wait_sec=600)` waits for the job. `trio_review(target_conv_id=...)` then reviews that worktree's diff.
-4. You check the diff, commit in the worktree, run `git merge trio/<wrk_id>`, and finish with `trio_cleanup`.
+4. Check the diff and bring the worker changes back with `trio_apply(conv_id=...)`. Once you verify the applied changes, remove the worker's copy with `trio_cleanup(force=True)`.
 
 You can also have an agent install trio for you. Send it: `Read https://github.com/lbt81957/trio-mcp/blob/main/docs/ai-install.md and follow Step 0 to Step 9 to install, register and verify trio-mcp.` The same guide covers installing into a venv without `uv`.
 
@@ -69,14 +69,20 @@ You can also have an agent install trio for you. Send it: `Read https://github.c
 | :--- | :--- |
 | `trio_ask` | Ask a peer a read-only question (default role `strategist`). |
 | `trio_reply` | Continue a session by `conv_id`, e.g. to ask a worker for further changes. |
-| `trio_dispatch` | Run a coding task in an isolated worktree (runs in the background by default). |
-| `trio_review` | Zero-context review of the repo diff, or of a worker's worktree via `target_conv_id`. |
-| `trio_status` | List recent jobs, or inspect one with `wait_sec` (up to 600), `tail_lines`, `full`, `include_diff`. |
+| `trio_dispatch` | Start a background worktree job. Options include `snapshot`, `write_set`, `write_mode` and `accept_cmd`. |
+| `trio_review` | Review the repo diff, a worker via `target_conv_id`, or explicit `files` with an optional `baseline_dir`. |
+| `trio_status` | Inspect a job with `wait_sec` (up to 600), `tail_lines`, `full` and `include_diff`. Shows write violations and host acceptance results. |
+| `trio_apply` | Three-way merge in a temporary index, then install files with rollback on failure. Preserves the caller's index. |
 | `trio_retry` | Re-run a failed or timed-out job from its saved prompt. The new ID is linked by `retry_of`. |
 | `trio_cleanup` | Remove a finished worker's worktree and branch. |
 | `trio_roles` | Show the active role presets after TOML overrides. |
 
 Statuses are `queued`, `running`, `done`, `failed` and `timeout`. A single-job lookup also returns `resumable`, plus a `response_path` that points to the full reply saved as Markdown. If a job times out, trio keeps whatever the agent had already written. Every tool except `trio_retry` also has a CLI command (`trio ask`, `trio dispatch --bg`, `trio status`, …). The CLI adds `trio doctor`, `trio setup-mcp` and `trio diff <wrk_id>`.
+
+- `snapshot="working"` includes tracked edits and non-ignored untracked files within a 200 MB budget. It lists skipped files in `snapshot_skipped_paths` and starts diffs after the snapshot commit. Set `[dispatch] snapshot_max_mb` or `TRIO_SNAPSHOT_MAX_MB` to change the budget.
+- `write_set` takes preferred repo-relative globs. Use `**` for nested directories. Status lists violations and warns about overlapping in-place runs.
+- `accept_cmd` or `[acceptance] cmd` takes an argument array such as `["python", "-m", "pytest"]` or a shell-quoted string. Trio resolves the executable outside the worker directory and runs it directly with a cleaned environment. Status records the exit code and last 50 lines when acceptance finishes.
+- Restart the MCP host after updating trio to refresh tool schemas. Server defaults come from `[dispatch] allow_unsandboxed_write` and `[status] include_diff` / `full` in `.trio/roles.toml`, or `TRIO_ALLOW_UNSANDBOXED_WRITE`, `TRIO_INCLUDE_DIFF` and `TRIO_FULL`. Explicit arguments override environment variables, which override TOML.
 
 ## Roles
 
@@ -94,11 +100,11 @@ trio does not hard-code any model IDs. Each CLI uses the model it is already con
 
 ## Safety model
 
-- `ask` and `review` always run read-only. Only `dispatch` writes, and by default it writes inside its own worktree.
-- All state lives under `<repo>/.trio/`, which gets its own `.gitignore` (`*`) so `git status` stays clean. Each worker's `TMP`/`TEMP`/`TMPDIR` points to `.trio/tmp/<conv_id>/`.
-- On native Windows, `claude` and `agy` have no OS write sandbox, so trio refuses write dispatch to them unless you opt in. You can opt in for one call with `allow_unsandboxed_write=True` (CLI: `--allow-unsandboxed-write`), or for a harness with `[harnesses.<name>] allow_unsandboxed_write = true` in `.trio/roles.toml`. An opted-in agent runs with your user permissions and can touch files outside the worktree.
-- `trio_cleanup` won't delete a worktree that has uncommitted files or unmerged commits unless you pass `force=True`.
-- trio only launches CLIs that are already installed and signed in. It never logs in for you and never forwards credentials.
+- Windows permits direct Claude and Antigravity writes by default and shows a sandbox warning. Set `allow_unsandboxed_write=False` or `[harnesses.<name>] allow_unsandboxed_write = false` to opt out. Direct dispatch uses the harness's normal hooks and settings.
+- `write_mode="blocks"` runs read-only, suppresses workspace hooks and plugins, and applies returned UTF-8 files. Git-ignored block outputs are included with a warning. Concurrent caller edits stop the batch.
+- Dispatch warns about write-set violations. Patch delivery requires `allow_outside=True` for outside-set files, always blocks reserved `.git` and `.trio` paths and unsafe links, and rolls back on failure.
+- Host acceptance launches an executable directly. On timeout, Windows stops the Job Object tree and POSIX stops the original process group. A POSIX child that starts a new session can survive.
+- Dispatch uses its own worktree by default. Trio stores state and per-worker temporary files under `.trio/`. Use `force=True` to clean up a worktree after you have preserved its edits.
 
 ---
 

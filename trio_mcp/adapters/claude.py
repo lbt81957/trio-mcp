@@ -81,11 +81,19 @@ class ClaudeAdapter:
         run_id: str,
         timeout_sec: int = 300,
         extra_env: dict[str, str] | None = None,
+        restricted_tools: bool = False,
     ) -> TurnResult:
         """Run or resume a persistent Claude Code session."""
         args = ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
         if sandbox == "read-only":
-            args.extend(["--permission-mode", "dontAsk", "--tools", "Read,Grep,Glob", "--allowedTools", "Read,Grep,Glob"])
+            args.extend([
+                "--permission-mode", "dontAsk", "--tools", "Read,Grep,Glob", "--allowedTools", "Read,Grep,Glob",
+            ])
+            if restricted_tools:
+                args.extend([
+                    "--safe-mode", "--setting-sources", "user", "--settings", json.dumps({"disableAllHooks": True}),
+                    "--strict-mcp-config", "--disallowedTools", "mcp__*",
+                ])
         else:
             args.extend(["--permission-mode", "acceptEdits"])
         if effort:

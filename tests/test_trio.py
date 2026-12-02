@@ -9,13 +9,14 @@ import sys
 import time
 import tomllib
 from pathlib import Path
+from threading import Thread
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 from typer.testing import CliRunner
 
-from trio_mcp import cli, relay, worker
+from trio_mcp import cli, relay, worker, workspace
 from trio_mcp.adapters import agy, claude, codex
 from trio_mcp.adapters.base import AdapterHealth, TurnResult
 from trio_mcp.adapters.process import ProcessResult, build_clean_env, resolve_cli_command, run_cli_subprocess
@@ -323,17 +324,18 @@ def test_review_escalates_after_two_revisions_of_same_target(store, target_workt
     assert relay.review_diff(store, target_conv_id=target_id, adapter_override=reviewer).revise_count == 1
 
 
-def test_windows_non_codex_write_guard(store):
-    # Patch relay.os.name without changing pathlib or subprocess on the test platform.
-    with patch.object(relay.os, "name", "nt"):
-        adapter = FakeAdapter("claude")
-        with pytest.raises(PermissionError, match="lacks an OS write sandbox"):
-            relay.dispatch_peer(store, prompt="Edit", to="claude", adapter_override=adapter)
-        assert not adapter.calls
-        out = relay.dispatch_peer(
-            store, prompt="Edit", to="claude", allow_unsandboxed_write=True, adapter_override=adapter
-        )
-    assert out.conversation.harness == "claude"
+@pytest.mark.parametrize("harness", ["claude", "agy"])
+def test_windows_direct_write_warns_by_default(store, harness):
+    adapter = FakeAdapter(harness)
+    windows = SimpleNamespace(**{**vars(os), "name": "nt"})
+    with patch.object(relay, "os", windows), patch.object(relay, "get_adapter", return_value=adapter):
+        result = mcp_call("trio_dispatch", prompt="Edit", to=harness, repo_path=str(store.repo_root), background=False)
+    assert result["ok"] and result["harness"] == harness
+    warning = f"{harness} has no OS write sandbox on Windows; writes are checked by write_set/snapshot guards"
+    assert result["warnings"] == [warning]
+    status = mcp_call("trio_status", conv_id=result["conv_id"], repo_path=str(store.repo_root))
+    assert status["warnings"] == [warning]
+    assert adapter.calls[0]["sandbox"] == "workspace-write"
 
 
 def test_worker_and_orphan_pid_detection(store):
@@ -504,7 +506,8 @@ def test_claude_read_only_cli_arguments(tmp_path):
         [
             "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
             "--permission-mode", "dontAsk",
-            "--tools", "Read,Grep,Glob", "--allowedTools", "Read,Grep,Glob", "--effort", "high",
+            "--tools", "Read,Grep,Glob", "--allowedTools", "Read,Grep,Glob",
+            "--effort", "high",
         ],
     )
 
@@ -535,6 +538,7 @@ def test_mcp_server_tools_and_structured_errors(store):
         "trio_dispatch",
         "trio_review",
         "trio_status",
+        "trio_apply",
         "trio_cleanup",
     }
 
@@ -826,21 +830,24 @@ def test_retry_can_recover_a_legacy_background_prompt(store):
     assert adapter.calls[0]["prompt"] == "Recover me"
 
 
-def test_mcp_windows_write_opt_in_per_call_and_per_harness(store, isolated_home):
+def test_mcp_windows_write_opt_out_per_call_and_per_harness(store, isolated_home):
     args = {"repo_path": str(store.repo_root), "prompt": "Build", "background": False, "worktree": False}
     adapter = FakeAdapter("agy")
-    with patch.object(relay.os, "name", "nt"), patch("trio_mcp.relay.get_adapter", return_value=adapter):
-        assert mcp_call("trio_dispatch", **args, to="agy")["error_code"] == "permission_denied"
-        assert mcp_call("trio_dispatch", **args, to="agy", allow_unsandboxed_write=True)["ok"]
-        settings = '[harnesses.agy]\nallow_unsandboxed_write = true\n'
+    windows = SimpleNamespace(**{**vars(os), "name": "nt"})
+    with patch.object(relay, "os", windows), patch("trio_mcp.relay.get_adapter", return_value=adapter):
+        assert mcp_call("trio_dispatch", **args, to="agy", allow_unsandboxed_write=False)["error_code"] == "permission_denied"
+        settings = '[harnesses.agy]\nallow_unsandboxed_write = false\n'
         global_config = isolated_home / ".trio-mcp"
         global_config.mkdir()
         (global_config / "roles.toml").write_text(settings, encoding="utf-8")
-        assert mcp_call("trio_dispatch", **args, to="agy")["error_code"] == "permission_denied"
-        (store.trio_dir / "roles.toml").write_text(settings, encoding="utf-8")
         assert mcp_call("trio_dispatch", **args, to="agy")["ok"]
-        assert mcp_call("trio_dispatch", **args, to="claude")["error_code"] == "permission_denied"
-    assert [call["sandbox"] for call in adapter.calls] == ["workspace-write", "workspace-write"]
+        (store.trio_dir / "roles.toml").write_text(settings, encoding="utf-8")
+        assert mcp_call("trio_dispatch", **args, to="agy")["error_code"] == "permission_denied"
+        assert mcp_call("trio_dispatch", **args, to="agy", allow_unsandboxed_write=True)["ok"]
+        assert mcp_call("trio_dispatch", **args, to="claude")["ok"]
+        blocks = mcp_call("trio_dispatch", **args, to="agy", write_mode="blocks")
+        assert blocks["ok"] and blocks["warnings"] == ["The worker returned no FILE blocks."]
+    assert [call["sandbox"] for call in adapter.calls] == ["workspace-write"] * 3 + ["read-only"]
 
 
 @pytest.mark.parametrize("background", [False, True])
@@ -873,6 +880,758 @@ def test_cleanup_succeeds_after_worker_branch_merged_into_main(store):
     assert cleaned["cleaned"] and cleaned["removed_worktree"] and cleaned["deleted_branch"]
     final = store.get_conversation(conv.conv_id)
     assert final.status == "done" and final.cleaned and not final.resumable
+
+
+def test_working_snapshot_and_three_way_delivery_preserve_the_callers_index(store):
+    repo = store.repo_root
+    lines = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine"]
+    (repo / "shared.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (repo / ".gitignore").write_text("*.ignored\n", encoding="utf-8")
+    (repo / "asset.bin").write_bytes(b"\x00original")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "Add patch fixtures")
+    git(repo, "config", "core.trustctime", "false")
+    head = git(repo, "rev-parse", "HEAD").stdout.strip()
+    (repo / "tracked.txt").write_text("staged caller edit\n", encoding="utf-8")
+    git(repo, "add", "tracked.txt")
+    (repo / "tracked.txt").write_text("unstaged caller edit\n", encoding="utf-8")
+    (repo / "asset.bin").write_bytes(b"\x00caller")
+    (repo / "private.ignored").write_text("ignored file", encoding="utf-8")
+    (repo / "draft.txt").write_text("caller draft\n", encoding="utf-8")
+    (repo / "overlay-only.txt").write_text("only in the caller overlay\n", encoding="utf-8")
+
+    def edit(cwd):
+        assert git(cwd, "status", "--porcelain").stdout == ""
+        assert git(cwd, "log", "-1", "--format=%s").stdout.strip() == "trio snapshot"
+        assert (cwd / "tracked.txt").read_text(encoding="utf-8") == "unstaged caller edit\n"
+        assert (cwd / "asset.bin").read_bytes() == b"\x00caller"
+        assert (cwd / "overlay-only.txt").is_file()
+        assert not (cwd / "private.ignored").exists()
+        (cwd / "shared.txt").write_text("\n".join([*lines[:-1], "worker end"]) + "\n", encoding="utf-8")
+        git(cwd, "add", "shared.txt")
+        git(cwd, "commit", "-m", "Worker commit")
+        (cwd / "draft.txt").write_text("caller draft\nworker addition\n", encoding="utf-8")
+        asset = cwd / "asset.bin"
+        index = Path(git(cwd, "rev-parse", "--path-format=absolute", "--git-path", "index").stdout.strip())
+        original = asset.stat()
+        asset.write_bytes(b"\x00worker")
+        os.utime(asset, ns=(original.st_atime_ns, original.st_mtime_ns))
+        os.utime(index, ns=(original.st_atime_ns, original.st_mtime_ns))
+        (cwd / "worker note.txt").write_text("new worker file\n", encoding="utf-8")
+
+    args = {"repo_path": str(repo)}
+    with patch("trio_mcp.relay.get_adapter", return_value=FakeAdapter(edit=edit)):
+        result = mcp_call("trio_dispatch", prompt="Edit", snapshot="working", background=False, **args)
+    assert result["ok"], result["error"]
+    conv_id = result["conv_id"]
+    status = mcp_call("trio_status", conv_id=conv_id, include_diff=True, **args)
+    assert status["base_sha"] == head
+    assert status["snapshot_sha"] != head and len(status["snapshot_overlay_hash"]) == 64
+    assert status["changed_paths"] == ["asset.bin", "draft.txt", "shared.txt", "worker note.txt"]
+    assert "+worker addition" in status["diff_excerpt"]
+    cli_diff = CliRunner().invoke(cli.app, ["diff", conv_id, "--repo", str(repo)])
+    assert cli_diff.exit_code == 0 and "+worker end" in cli_diff.output
+    assert "overlay-only.txt" not in status["diff_stat"] + status["diff_excerpt"] + cli_diff.output
+    assert "tracked.txt" not in status["diff_stat"] + cli_diff.output
+
+    (repo / "shared.txt").write_text("\n".join(["caller start", *lines[1:]]) + "\n", encoding="utf-8")
+    before_index = git(repo, "diff", "--cached").stdout
+    delivered = mcp_call("trio_apply", conv_id=conv_id, **args)
+    assert delivered["ok"], delivered
+    assert delivered["files_touched"] == status["changed_paths"]
+    assert (repo / "shared.txt").read_text(encoding="utf-8").splitlines() == [
+        "caller start", *lines[1:-1], "worker end",
+    ]
+    assert (repo / "draft.txt").read_text(encoding="utf-8") == "caller draft\nworker addition\n"
+    assert (repo / "worker note.txt").read_text(encoding="utf-8") == "new worker file\n"
+    assert (repo / "asset.bin").read_bytes() == b"\x00worker"
+    assert git(repo, "diff", "--cached").stdout == before_index
+    assert git(repo, "rev-parse", "HEAD").stdout.strip() == head
+
+
+@pytest.mark.parametrize("directory_overrides", [False, True])
+def test_internal_git_ignores_inherited_repository_overrides(store, monkeypatch, directory_overrides):
+    repo = store.repo_root
+    (repo / "pre-staged.txt").write_bytes(b"intentionally staged\n")
+    git(repo, "add", "pre-staged.txt")
+    (repo / "snapshot-only.txt").write_bytes(b"untracked in caller\n")
+    index = repo / ".git" / "index"
+    index_before = index.read_bytes()
+    monkeypatch.setenv("GIT_INDEX_FILE", str(index))
+    if directory_overrides:
+        fake_git_dir = repo / ".git" / "unrelated"
+        for name in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"):
+            monkeypatch.setenv(name, str(fake_git_dir))
+        monkeypatch.setenv("GIT_WORK_TREE", str(repo))
+
+    def edit(cwd):
+        assert (cwd / "snapshot-only.txt").read_bytes() == b"untracked in caller\n"
+        (cwd / "worker.txt").write_bytes(b"worker only\n")
+
+    conv = relay.dispatch_peer(store, prompt="Edit", snapshot="working", adapter_override=FakeAdapter(edit=edit)).conversation
+    assert conv.status == "done", conv.error
+    assert conv.changed_paths == ["worker.txt"]
+    assert index.read_bytes() == index_before
+    result = relay.apply_worktree(store, conv.conv_id)
+    assert result["ok"] and result["files_touched"] == ["worker.txt"], result
+    assert index.read_bytes() == index_before
+    assert (repo / "worker.txt").read_bytes() == b"worker only\n"
+
+
+@pytest.mark.parametrize(("first", "last"), [(b"first\n", b"last\n"), (b"first\r\n", b"last\r\n")])
+def test_apply_preserves_caller_line_endings_with_autocrlf(store, first, last):
+    repo = store.repo_root
+    git(repo, "config", "core.autocrlf", "true")
+    target = repo / "tracked.txt"
+    target.write_bytes(b"first\nchange this\nlast\n")
+    git(repo, "add", "tracked.txt")
+    git(repo, "commit", "-m", "Add line endings fixture")
+    target.write_bytes(first + b"change this\n" + last)
+
+    def edit(cwd):
+        changed = cwd / "tracked.txt"
+        changed.write_bytes(changed.read_bytes().replace(b"change this", b"worker change"))
+
+    conv = relay.dispatch_peer(store, prompt="Edit one line", adapter_override=FakeAdapter(edit=edit)).conversation
+    assert conv.status == "done", conv.error
+    applied = relay.apply_worktree(store, conv.conv_id)
+    assert applied["ok"] and applied["files_touched"] == ["tracked.txt"], applied
+    assert target.read_bytes() == first + b"worker change\n" + last
+
+
+def test_apply_refuses_conflicts_without_touching_files_or_index(store):
+    repo = store.repo_root
+
+    def edit(cwd):
+        (cwd / "tracked.txt").write_text("worker conflict\n", encoding="utf-8")
+        (cwd / "added.txt").write_text("could apply cleanly\n", encoding="utf-8")
+
+    conv = relay.dispatch_peer(store, prompt="Edit", adapter_override=FakeAdapter(edit=edit)).conversation
+    (repo / "tracked.txt").write_text("caller conflict\n", encoding="utf-8")
+    git(repo, "add", "tracked.txt")
+    result = mcp_call("trio_apply", conv_id=conv.conv_id, repo_path=str(repo))
+    assert result["ok"] is False and "cleanly" in result["error"] and result["files_touched"] == []
+    assert (repo / "tracked.txt").read_text(encoding="utf-8") == "caller conflict\n"
+    assert not (repo / "added.txt").exists()
+    assert git(repo, "status", "--porcelain").stdout == "M  tracked.txt\n"
+
+
+def test_apply_delivers_a_worker_rename_without_staging_it(store):
+    repo = store.repo_root
+    adapter = FakeAdapter(edit=lambda cwd: git(cwd, "mv", "tracked.txt", "renamed.txt"))
+    conv = relay.dispatch_peer(store, prompt="Rename", adapter_override=adapter).conversation
+    result = CliRunner().invoke(cli.app, ["apply", conv.conv_id, "--repo", str(repo)])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["files_touched"] == ["renamed.txt", "tracked.txt"]
+    assert not (repo / "tracked.txt").exists()
+    assert git(repo, "diff", "--cached").stdout == ""
+    assert (repo / "renamed.txt").read_text(encoding="utf-8") == "baseline\n"
+
+
+@pytest.mark.parametrize("directory_before", [False, True])
+def test_apply_delivers_file_directory_transitions(store, directory_before):
+    repo = store.repo_root
+    original = repo / "shape"
+    if directory_before:
+        original.mkdir()
+        (original / "before.txt").write_text("before\n", encoding="utf-8")
+    else:
+        original.write_text("before\n", encoding="utf-8")
+    git(repo, "add", "shape")
+    git(repo, "commit", "-m", "Add path shape fixture")
+
+    def edit(cwd):
+        path = cwd / "shape"
+        if directory_before:
+            (path / "before.txt").unlink()
+            path.rmdir()
+            path.write_text("after\n", encoding="utf-8")
+        else:
+            path.unlink()
+            path.mkdir()
+            (path / "after.txt").write_text("after\n", encoding="utf-8")
+
+    conv = relay.dispatch_peer(store, prompt="Replace", adapter_override=FakeAdapter(edit=edit)).conversation
+    result = relay.apply_worktree(store, conv.conv_id)
+    assert result["ok"], result
+    assert result["files_touched"] == ["shape", f"shape/{'before' if directory_before else 'after'}.txt"]
+    destination = original if directory_before else original / "after.txt"
+    assert destination.read_text(encoding="utf-8") == "after\n"
+
+
+def test_working_snapshot_warns_and_skips_large_untracked_files(store, monkeypatch):
+    store.init_workspace()
+    repo = store.repo_root
+    (store.trio_dir / "roles.toml").write_text("[dispatch]\nsnapshot_max_mb = 0\n", encoding="utf-8")
+    (repo / "untracked.txt").write_text("one or more bytes", encoding="utf-8")
+    (repo / "a-large.bin").write_bytes(b"\0" * (1024 * 1024))
+    (repo / "z-empty.txt").touch()
+    (repo / "tracked.txt").write_text("tracked overlay\n", encoding="utf-8")
+    adapter = FakeAdapter()
+    with patch.object(relay, "get_adapter", return_value=adapter):
+        result = mcp_call("trio_dispatch", prompt="No room", repo_path=str(repo), snapshot="working", background=False)
+    skipped = ["a-large.bin", "untracked.txt"]
+    assert result["ok"] and result["snapshot_skipped_paths"] == skipped
+    assert len(result["warnings"]) == 1 and all(path in result["warnings"][0] for path in skipped)
+    status = mcp_call("trio_status", conv_id=result["conv_id"], repo_path=str(repo))
+    assert status["snapshot_skipped_paths"] == skipped and status["warnings"] == result["warnings"]
+    cwd = Path(result["worktree_path"])
+    assert (cwd / "z-empty.txt").is_file()
+    assert (cwd / "tracked.txt").read_text(encoding="utf-8") == "tracked overlay\n"
+    assert all(not (cwd / path).exists() for path in skipped)
+    monkeypatch.setenv("TRIO_SNAPSHOT_MAX_MB", "1")
+    conv = relay.dispatch_peer(store, prompt="Room", snapshot="working", adapter_override=adapter).conversation
+    assert conv.status == "done" and conv.snapshot_skipped_paths == ["a-large.bin"]
+    assert (Path(conv.cwd) / "untracked.txt").is_file()
+    assert conv.diff_stat == "" and conv.changed_paths == []
+    assert relay.cleanup_worktree(store, conv.conv_id)["cleaned"]
+
+
+def test_review_explicit_untracked_files_and_baseline(store, tmp_path):
+    repo = store.repo_root
+    content = "intro\n" + "x" * 17000 + "\nlast line must reach the reviewer\n"
+    (repo / "draft.md").write_text(content, encoding="utf-8")
+    (repo / "tracked.txt").write_text("irrelevant change\n", encoding="utf-8")
+    baseline = tmp_path / "baseline"
+    baseline.mkdir()
+    (baseline / "draft.md").write_text("old draft\n", encoding="utf-8")
+    (baseline / "removed.md").write_text("old removed content\n", encoding="utf-8")
+    (repo / "added.md").write_text("new file\n", encoding="utf-8")
+    reviewer = FakeAdapter(response="PASS")
+    with patch("trio_mcp.relay.get_adapter", return_value=reviewer):
+        full = mcp_call("trio_review", repo_path=str(repo), files=["draft.md"])
+        compared = mcp_call(
+            "trio_review", repo_path=str(repo), files=[str(repo / "draft.md"), "added.md", "removed.md"],
+            baseline_dir=str(baseline),
+        )
+        invalid = mcp_call("trio_review", repo_path=str(repo), files=["../baseline/draft.md"])
+    assert full["verdict"] == compared["verdict"] == "PASS"
+    assert content in reviewer.calls[0]["prompt"]
+    assert all("irrelevant change" not in call["prompt"] and call["sandbox"] == "read-only" for call in reviewer.calls)
+    diff = reviewer.calls[1]["prompt"]
+    assert "-old draft" in diff and "+last line must reach the reviewer" in diff
+    assert "--- /dev/null\n+++ b/added.md" in diff and "--- a/removed.md\n+++ /dev/null" in diff
+    assert invalid["error_code"] == "invalid_argument"
+
+
+def test_worktree_write_set_reports_committed_and_untracked_violations(store):
+    def edit(cwd):
+        commit_edit(cwd)
+        (cwd / "allowed").mkdir()
+        (cwd / "allowed" / "good.md").write_text("allowed\n", encoding="utf-8")
+        (cwd / "allowed" / "bad.txt").write_text("outside allowed extension\n", encoding="utf-8")
+
+    conv = relay.dispatch_peer(
+        store, prompt="Edit", write_set=["allowed/**/*.md"], adapter_override=FakeAdapter(edit=edit),
+    ).conversation
+    args = {"repo_path": str(store.repo_root), "conv_id": conv.conv_id}
+    status = mcp_call("trio_status", **args)
+    assert status["write_set_violations"] == ["allowed/bad.txt", "tracked.txt"]
+    assert status["status"] == "done" and status["warnings"] == ["Write-set violations: allowed/bad.txt, tracked.txt"]
+    denied = mcp_call("trio_apply", **args)
+    assert denied["ok"] is False and denied["write_set_violations"] == status["write_set_violations"]
+    assert not (store.repo_root / "allowed").exists()
+    applied = mcp_call("trio_apply", allow_outside=True, **args)
+    assert applied["ok"] and applied["files_touched"] == ["allowed/bad.txt", "allowed/good.md", "tracked.txt"]
+
+
+def test_in_place_write_set_compares_run_boundaries(store):
+    repo = store.repo_root
+    (repo / ".gitignore").write_text("ignored.txt\n", encoding="utf-8")
+    (repo / "tracked.txt").write_text("preexisting caller edit\n", encoding="utf-8")
+    (repo / "old.txt").write_text("before\n", encoding="utf-8")
+    (repo / "removed.txt").write_text("removed during turn\n", encoding="utf-8")
+
+    def edit(cwd):
+        old = cwd / "old.txt"
+        info = old.stat()
+        old.write_text("after!\n", encoding="utf-8")
+        os.utime(old, ns=(info.st_atime_ns, info.st_mtime_ns))
+        (cwd / "removed.txt").unlink()
+        (cwd / "allowed.txt").write_text("allowed edit\n", encoding="utf-8")
+        (cwd / "ignored.txt").write_text("ignored edit\n", encoding="utf-8")
+        (cwd / ".trio" / "internal.txt").write_text("trio state\n", encoding="utf-8")
+
+    conv = relay.dispatch_peer(
+        store, prompt="Edit", use_worktree=False, write_set=["allowed.txt"], adapter_override=FakeAdapter(edit=edit),
+    ).conversation
+    status = mcp_call("trio_status", conv_id=conv.conv_id, repo_path=str(repo), include_diff=True)
+    assert status["changed_paths"] == ["allowed.txt", "old.txt", "removed.txt"]
+    assert status["write_set_violations"] == ["old.txt", "removed.txt"]
+    assert "tracked.txt" not in relay.get_worktree_diff(store, conv.conv_id)[1]
+
+
+def test_in_place_overlap_warns_for_paths_that_do_not_exist(store):
+    active = save_running(store, "wrk_active", pid=os.getpid())
+    active.write_set = ["src/**/new-*.py"]
+    store.save_conversation(active)
+    args = {"repo_path": str(store.repo_root), "prompt": "Edit", "worktree": False, "background": False}
+    with patch("trio_mcp.relay.get_adapter", return_value=FakeAdapter()):
+        overlapping = mcp_call("trio_dispatch", **args, write_set=["src/service/*.py"])
+        separate = mcp_call("trio_dispatch", **args, write_set=["src/service/*.md"])
+        isolated = mcp_call("trio_dispatch", **{**args, "worktree": True}, write_set=["src/service/*.py"])
+    assert len(overlapping["warnings"]) == 1 and "wrk_active" in overlapping["warnings"][0]
+    assert separate["warnings"] == isolated["warnings"] == []
+
+
+@pytest.mark.parametrize("harness", ["claude", "agy"])
+def test_blocks_use_read_only_cli_tools_and_save_accepted_files(store, detached_worker, harness):
+    repo = store.repo_root
+    for config in (".claude", ".agents"):
+        (repo / config).mkdir()
+    (repo / ".claude" / "settings.json").write_text(
+        '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo fixture"}]}]}}',
+        encoding="utf-8",
+    )
+    (repo / ".agents" / "hooks.json").write_text('{"hooks": {}}', encoding="utf-8")
+    (repo / ".agents" / "plugins").mkdir()
+    response = "<<<FILE tracked.txt>>>\nworker text\n<<<END>>>\n<<<FILE docs/new.md>>>\nnew doc\n<<<END>>>"
+    if harness == "claude":
+        module, adapter = claude, claude.ClaudeAdapter()
+        binary = patch.object(module, "resolve_cli_command", side_effect=lambda name, args: ([name, *args], name))
+        event = {"type": "result", "subtype": "success", "result": response}
+    else:
+        module, adapter = agy, agy.AgyAdapter()
+        binary = patch.object(module, "_find_agy_binary", return_value="agy")
+        event = {"event": "result", "result": {"status": "SUCCESS", "response": response}}
+    launch_args = {"repo_path": str(repo), "prompt": "Write docs", "to": harness, "worktree": False}
+    launched = mcp_call("trio_dispatch", **launch_args, write_set=["tracked.txt", "docs/**"], write_mode="blocks")
+    conv_id = launched["conv_id"]
+    assert json.loads(detached_worker[conv_id].read_text(encoding="utf-8"))["sandbox"] == "read-only"
+    with (
+        binary,
+        patch.object(module, "run_cli_subprocess", return_value=ProcessResult(0, json.dumps(event), "", 0)) as run,
+    ):
+        assert worker.run_background_job(repo, conv_id, detached_worker[conv_id], adapter_override=adapter) == 0
+    argv = run.call_args.kwargs["argv"]
+    if harness == "claude":
+        assert argv[argv.index("--tools") + 1] == "Read,Grep,Glob"
+        assert "--strict-mcp-config" in argv and "--safe-mode" in argv
+        assert argv[argv.index("--setting-sources") + 1] == "user"
+        assert json.loads(argv[argv.index("--settings") + 1])["disableAllHooks"] is True
+    else:
+        assert "--sandbox" in argv
+        assert "--add-dir" not in argv
+        details = json.loads(argv[argv.index("--settings") + 1])
+        assert {"write_file(*)", "command(*)", "mcp(*)"} <= set(details["permissions"]["deny"])
+        assert details["permissions"]["allow"] == [f"read_file({repo.as_posix()})"]
+        isolated = run.call_args.kwargs["cwd"]
+        assert isolated != repo and workspace.git_root(isolated) == isolated
+        assert {entry.name for entry in isolated.iterdir()} == {".git"}
+    status = mcp_call("trio_status", conv_id=conv_id, repo_path=str(repo), include_diff=True)
+    assert status["write_mode"] == "blocks" and status["changed_paths"] == ["docs/new.md", "tracked.txt"]
+    assert status["write_set_violations"] == [] and "+worker text" in status["diff_excerpt"]
+    assert (repo / "tracked.txt").read_text(encoding="utf-8") == "worker text\n"
+    assert (repo / "docs" / "new.md").read_text(encoding="utf-8") == "new doc\n"
+
+
+@pytest.mark.parametrize("harness", ["claude", "agy"])
+def test_normal_dispatch_and_ask_keep_harness_settings(store, harness):
+    if harness == "claude":
+        module, adapter = claude, claude.ClaudeAdapter()
+        binary = patch.object(module, "resolve_cli_command", side_effect=lambda name, args: ([name, *args], name))
+        event = {"type": "result", "result": "done"}
+    else:
+        module, adapter = agy, agy.AgyAdapter()
+        binary = patch.object(module, "_find_agy_binary", return_value="agy")
+        event = {"event": "result", "result": {"status": "SUCCESS", "response": "done"}}
+    with (
+        binary,
+        patch.object(module, "run_cli_subprocess", return_value=ProcessResult(0, json.dumps(event), "", 0)) as run,
+    ):
+        direct = relay.dispatch_peer(store, prompt="Edit", to=harness, adapter_override=adapter)
+        asked = relay.ask_peer(store, prompt="Read", to=harness, clean_context=False, adapter_override=adapter)
+    assert direct.turn.ok and asked.turn.ok
+    for call, expected in zip(run.call_args_list, [Path(direct.conversation.cwd), store.repo_root], strict=True):
+        assert call.kwargs["cwd"] == expected
+        assert not {"--safe-mode", "--settings", "--setting-sources", "--disable-slash-commands"} & set(call.kwargs["argv"])
+
+
+@pytest.mark.parametrize("bad_path", [
+    "../escape.txt", ".git/config", "pkg/.TrIo/roles.toml", "pkg\\.GiT\\config",
+    "C:/drive.txt", "//server/share/file", "/absolute", "tracked.txt:stream", "tracked.txt/a",
+])
+def test_blocks_refuse_the_entire_batch_for_invalid_paths(store, bad_path):
+    response = (
+        "<<<FILE good.txt>>>\nwould be allowed\n<<<END>>>\n"
+        f"<<<FILE {bad_path}>>>\nrejected\n<<<END>>>"
+    )
+    conv = relay.dispatch_peer(
+        store, prompt="Write", write_mode="blocks", write_set=["good.txt", "tracked.txt/**"], use_worktree=False,
+        adapter_override=FakeAdapter("claude", response=response),
+    ).conversation
+    assert conv.status == "failed" and not conv.changed_paths
+    assert not (store.repo_root / "good.txt").exists()
+
+
+@pytest.mark.parametrize("worktree", [True, False])
+def test_file_blocks_warn_for_outside_set_outputs(store, worktree):
+    response = "<<<FILE good.txt>>>\nallowed\n<<<END>>>\n<<<FILE outside.txt>>>\nextra\n<<<END>>>"
+    conv = relay.dispatch_peer(
+        store, prompt="Write", write_mode="blocks", write_set=["good.txt"], use_worktree=worktree,
+        adapter_override=FakeAdapter(response=response),
+    ).conversation
+    assert conv.status == "done" and conv.write_set_violations == ["outside.txt"]
+    assert conv.warnings == ["Write-set violations: outside.txt"]
+    assert conv.changed_paths == ["good.txt", "outside.txt"]
+    assert (Path(conv.cwd) / "outside.txt").read_text(encoding="utf-8") == "extra\n"
+    if worktree:
+        assert not relay.apply_worktree(store, conv.conv_id)["ok"]
+        assert relay.apply_worktree(store, conv.conv_id, allow_outside=True)["files_touched"] == conv.changed_paths
+
+
+def test_host_acceptance_uses_worker_directory_and_captures_tail(store, tmp_path, detached_worker, monkeypatch):
+    store.init_workspace()
+    script = tmp_path / "accept.py"
+    script.write_text(
+        "import os, pathlib, sys\n"
+        "assert 'committed worker edit' in pathlib.Path('tracked.txt').read_text()\n"
+        "assert os.environ['TRIO_HOST_FIXTURE'] == 'host'\n"
+        "for index in range(60): print(f'row {index}')\n"
+        "print(pathlib.Path.cwd())\n"
+        "sys.exit(7)\n",
+        encoding="utf-8",
+    )
+    cmd = [sys.executable, str(script)]
+    (store.trio_dir / "roles.toml").write_text(f"[acceptance]\ncmd = {json.dumps(cmd)}\n", encoding="utf-8")
+    monkeypatch.setenv("TRIO_HOST_FIXTURE", "host")
+    conv = relay.dispatch_peer(store, prompt="Edit then test", background=True).conversation
+    assert worker.run_background_job(
+        store.repo_root, conv.conv_id, detached_worker[conv.conv_id], adapter_override=FakeAdapter(edit=commit_edit),
+    ) == 0
+    status = mcp_call("trio_status", conv_id=conv.conv_id, repo_path=str(store.repo_root))
+    acceptance = status["acceptance"]
+    assert acceptance["cmd"] == cmd and acceptance["exit_code"] == 7
+    lines = acceptance["tail"].splitlines()
+    assert len(lines) == 50 and lines[0] == "row 11" and lines[-1] == conv.cwd
+    overridden = relay.dispatch_peer(
+        store, prompt="Skip configured command", accept_cmd=" ", adapter_override=FakeAdapter(),
+    ).conversation
+    assert overridden.acceptance is None
+
+
+def test_acceptance_excludes_worker_executables_and_cleans_environment(store, monkeypatch):
+    repo = store.repo_root
+    name = Path(sys.executable).name
+    (repo / name).write_bytes(b"this worker file must never be executed")
+    monkeypatch.setenv("PATH", os.pathsep.join(["", ".", str(repo), str(Path(sys.executable).parent)]))
+    monkeypatch.setenv("PYTHONPATH", str(repo))
+    monkeypatch.setenv("NODE_OPTIONS", "fixture")
+    monkeypatch.setenv("CLAUDECODE", "fixture")
+    command = shlex.join([name, "-c", (
+        "import os; assert not {'PYTHONPATH', 'NODE_OPTIONS', 'CLAUDECODE'} & os.environ.keys(); "
+        "print('host executable')"
+    )])
+    # Git is unnecessary for this in-place turn. The only command on PATH is the host Python.
+    result = relay.dispatch_peer(
+        store, prompt="Host test", use_worktree=False, accept_cmd=command, adapter_override=FakeAdapter(),
+    ).conversation
+    assert result.acceptance is not None and result.acceptance.exit_code == 0, result.acceptance
+    assert result.acceptance.tail.strip() == "host executable"
+
+
+def test_reserved_paths_violate_wildcard_scope_and_cannot_be_applied(store):
+    def edit(cwd):
+        (cwd / "pkg" / ".TrIo").mkdir(parents=True)
+        (cwd / "pkg" / ".TrIo" / "roles.toml").write_text("worker-controlled\n", encoding="utf-8")
+        (cwd / ".trio").mkdir(exist_ok=True)
+        (cwd / ".trio" / "roles.toml").write_text("worker-controlled\n", encoding="utf-8")
+        git(cwd, "add", "-f", ".trio/roles.toml", "pkg/.TrIo/roles.toml")
+
+    conv = relay.dispatch_peer(store, prompt="Scoped", write_set=["**"], adapter_override=FakeAdapter(edit=edit)).conversation
+    args = {"conv_id": conv.conv_id, "repo_path": str(store.repo_root)}
+    status = mcp_call("trio_status", **args)
+    reserved = [".trio/roles.toml", "pkg/.TrIo/roles.toml"]
+    assert status["write_set_violations"] == reserved
+    result = mcp_call("trio_apply", **args, allow_outside=True)
+    assert not result["ok"] and result["write_set_violations"] == reserved
+    assert result["files_touched"] == []
+    assert not (store.trio_dir / "roles.toml").exists()
+    assert not (store.repo_root / "pkg").exists()
+
+
+def test_patch_and_write_set_refuse_linked_ancestors(store, monkeypatch):
+    repo = store.repo_root
+    target = repo / "link"
+    target.mkdir()
+    actual_is_link = workspace._is_link
+    monkeypatch.setattr(workspace, "_is_link", lambda path: path == target or actual_is_link(path))
+    assert workspace.outside_write_set(repo, ["link/output.md"], ["**"]) == ["link/output.md"]
+
+    def edit(cwd):
+        (cwd / "link").mkdir()
+        (cwd / "link" / "output.md").write_text("inside worker\n", encoding="utf-8")
+
+    conv = relay.dispatch_peer(store, prompt="Write", write_set=["**"], adapter_override=FakeAdapter(edit=edit)).conversation
+    result = mcp_call("trio_apply", repo_path=str(repo), conv_id=conv.conv_id, allow_outside=True)
+    assert not result["ok"] and result["write_set_violations"] == ["link/output.md"]
+    assert not list(target.iterdir())
+
+
+def test_apply_rolls_back_when_a_later_file_replacement_fails(store, monkeypatch):
+    repo = store.repo_root
+    (repo / "delete-me.bin").write_bytes(b"\x00before")
+    git(repo, "add", "delete-me.bin")
+    git(repo, "commit", "-m", "Add binary fixture")
+    (repo / "untouched.bin").write_bytes(b"\x00independent")
+    (repo / "tracked.txt").write_bytes(b"caller staged version\r\n")
+    git(repo, "add", "tracked.txt")
+    (repo / "tracked.txt").write_bytes(b"caller working version\r\n")
+
+    def edit(cwd):
+        (cwd / "delete-me.bin").unlink()
+        (cwd / "added.txt").write_text("new file\n", encoding="utf-8")
+        (cwd / "tracked.txt").write_text("worker edit\n", encoding="utf-8")
+        (cwd / "zz-new-dir").mkdir()
+        (cwd / "zz-new-dir" / "fail.txt").write_text("injected failure\n", encoding="utf-8")
+
+    conv = relay.dispatch_peer(
+        store, prompt="Multi-file patch", snapshot="working", adapter_override=FakeAdapter(edit=edit),
+    ).conversation
+    index = repo / ".git" / "index"
+    before_index = index.read_bytes()
+    before_tree = {path.name: path.read_bytes() for path in repo.iterdir() if path.is_file()}
+    original_replace = workspace._replace_file
+
+    def fail_last(target, data, mode, **kwargs):
+        if target.name == "fail.txt":
+            assert (repo / "added.txt").exists()
+            assert (repo / "tracked.txt").read_bytes() != before_tree["tracked.txt"]
+            assert not (repo / "delete-me.bin").exists()
+            raise PermissionError("injected replacement failure")
+        return original_replace(target, data, mode, **kwargs)
+
+    monkeypatch.setattr(workspace, "_replace_file", fail_last)
+    result = mcp_call("trio_apply", repo_path=str(repo), conv_id=conv.conv_id)
+    assert not result["ok"] and result["files_touched"] == []
+    assert "injected replacement failure" in result["error"]
+    assert {path.name: path.read_bytes() for path in repo.iterdir() if path.is_file()} == before_tree
+    assert not (repo / "zz-new-dir").exists()
+    assert index.read_bytes() == before_index
+
+
+@pytest.mark.parametrize("delivery", ["patch", "blocks"])
+@pytest.mark.parametrize("save_during_fingerprint", [False, True])
+def test_rollback_preserves_concurrent_saves_and_reports_conflicts(store, monkeypatch, delivery, save_during_fingerprint):
+    repo = store.repo_root
+    deleted = repo / "deleted.txt"
+    deleted.write_bytes(b"original deletion target\n")
+    git(repo, "add", "deleted.txt")
+    git(repo, "commit", "-m", "Track deletion fixture")
+    updates = {
+        "added.txt": b"new file\n",
+        "safe-to-undo.txt": b"only Trio wrote this\n",
+        "tracked.txt": b"worker text\n",
+        "z-fail.txt": b"later failure\n",
+    }
+    saved = {"added.txt": b"caller saved the new file\n", "tracked.txt": b"caller save\n"}
+
+    def edit(cwd):
+        for name, content in updates.items():
+            (cwd / name).write_bytes(content)
+        (cwd / deleted.name).unlink()
+
+    original_replace = workspace._replace_file
+    original_fingerprint = workspace._file_fingerprint
+    save_on_read = False
+
+    def fingerprint_then_save(path):
+        nonlocal save_on_read
+        fingerprint = original_fingerprint(path)
+        if save_on_read and path == repo / "tracked.txt":
+            save_on_read = False
+            original = path.stat()
+            pending = repo / "caller-save.tmp"
+            pending.write_bytes(saved[path.name])
+            os.utime(pending, ns=(original.st_atime_ns, original.st_mtime_ns))
+            pending.replace(path)
+        return fingerprint
+
+    def save_then_fail(target, data, mode, **kwargs):
+        nonlocal save_on_read
+        if target.name == "z-fail.txt":
+            if delivery == "patch":
+                assert not deleted.exists()
+                deleted.write_bytes(b"caller recreated the deleted file\n")
+            save_on_read = save_during_fingerprint
+            raise PermissionError("injected later failure")
+        written = original_replace(target, data, mode, **kwargs)
+        if target.name in saved and not (target.name == "tracked.txt" and save_during_fingerprint):
+            original = target.stat()
+            target.write_bytes(saved[target.name])
+            os.utime(target, ns=(original.st_atime_ns, original.st_mtime_ns))
+        return written
+
+    monkeypatch.setattr(workspace, "_replace_file", save_then_fail)
+    monkeypatch.setattr(workspace, "_file_fingerprint", fingerprint_then_save)
+    if delivery == "patch":
+        conv = relay.dispatch_peer(store, prompt="Edit", adapter_override=FakeAdapter(edit=edit)).conversation
+        result = mcp_call("trio_apply", repo_path=str(repo), conv_id=conv.conv_id)
+        assert not result["ok"]
+        error = result["error"]
+        assert deleted.read_bytes() == b"caller recreated the deleted file\n"
+        assert "Rollback conflict at: added.txt, deleted.txt, tracked.txt" in error
+    else:
+        response = "".join(f"<<<FILE {name}>>>\n{content.decode()}<<<END>>>\n" for name, content in updates.items())
+        conv = relay.dispatch_peer(
+            store, prompt="Edit", write_mode="blocks", use_worktree=False,
+            adapter_override=FakeAdapter(response=response),
+        ).conversation
+        assert conv.status == "failed"
+        error = conv.error
+        assert "Rollback conflict at: added.txt, tracked.txt" in error
+    assert "injected later failure" in error
+    assert all((repo / name).read_bytes() == content for name, content in saved.items())
+    assert not (repo / "safe-to-undo.txt").exists()
+    assert not (repo / "z-fail.txt").exists()
+
+
+@pytest.mark.parametrize("target_name", ["tracked.txt", "ignored.txt"])
+def test_in_place_blocks_refuse_to_overwrite_a_concurrent_edit(store, target_name):
+    if target_name == "ignored.txt":
+        (store.repo_root / ".gitignore").write_text("ignored.txt\n", encoding="utf-8")
+        (store.repo_root / target_name).write_text("existing ignored file\n", encoding="utf-8")
+
+    def concurrent_save(cwd):
+        target = cwd / target_name
+        original = target.stat()
+        target.write_bytes(b"caller saved while the turn ran\r\n")
+        os.utime(target, ns=(original.st_atime_ns, original.st_mtime_ns))
+
+    response = f"<<<FILE new.txt>>>\nnew\n<<<END>>>\n<<<FILE {target_name}>>>\nworker text\n<<<END>>>"
+    conv = relay.dispatch_peer(
+        store, prompt="Edit", write_mode="blocks", write_set=["**"], use_worktree=False,
+        adapter_override=FakeAdapter(response=response, edit=concurrent_save),
+    ).conversation
+    assert conv.status == "failed" and f"conflict: {target_name}" in conv.error
+    assert (store.repo_root / target_name).read_bytes() == b"caller saved while the turn ran\r\n"
+    assert not (store.repo_root / "new.txt").exists()
+
+
+@pytest.mark.parametrize("worktree", [True, False])
+def test_block_delivery_reports_and_includes_ignored_targets(store, worktree):
+    repo = store.repo_root
+    (repo / ".gitignore").write_text("*.ignored\n", encoding="utf-8")
+    git(repo, "add", ".gitignore")
+    git(repo, "commit", "-m", "Ignore block fixture")
+    if not worktree:
+        (repo / "draft.ignored").write_text("existing ignored document\n", encoding="utf-8")
+    response = "<<<FILE good.txt>>>\nallowed\n<<<END>>>\n<<<FILE draft.ignored>>>\nignored\n<<<END>>>"
+    conv = relay.dispatch_peer(
+        store, prompt="Write", use_worktree=worktree, write_mode="blocks",
+        adapter_override=FakeAdapter(response=response),
+    ).conversation
+    assert conv.status == "done", conv.error
+    assert conv.warnings == ["Included Git-ignored file blocks: draft.ignored"]
+    assert conv.changed_paths == ["draft.ignored", "good.txt"]
+    assert (Path(conv.cwd) / "draft.ignored").read_text(encoding="utf-8") == "ignored\n"
+    assert (Path(conv.cwd) / "good.txt").read_text(encoding="utf-8") == "allowed\n"
+    if worktree:
+        assert "draft.ignored" in relay.get_worktree_diff(store, conv.conv_id)[2]
+        assert "draft.ignored" in relay.cleanup_worktree(store, conv.conv_id)["dirty_files"]
+        assert relay.apply_worktree(store, conv.conv_id)["files_touched"] == conv.changed_paths
+        assert (repo / "draft.ignored").read_text(encoding="utf-8") == "ignored\n"
+
+
+def test_block_batch_delivers_a_file_ignored_by_its_own_rules(store):
+    response = "<<<FILE .gitignore>>>\nhidden.md\n<<<END>>>\n<<<FILE hidden.md>>>\ntext\n<<<END>>>"
+    conv = relay.dispatch_peer(
+        store, prompt="Write", write_mode="blocks", write_set=["**"], adapter_override=FakeAdapter(response=response),
+    ).conversation
+    assert conv.status == "done" and conv.warnings == ["Included Git-ignored file blocks: hidden.md"]
+    assert conv.changed_paths == [".gitignore", "hidden.md"]
+    reviewer = FakeAdapter(response="PASS")
+    assert relay.review_diff(store, target_conv_id=conv.conv_id, adapter_override=reviewer).verdict == "PASS"
+    assert "+++ b/hidden.md" in reviewer.calls[0]["prompt"]
+    assert relay.apply_worktree(store, conv.conv_id)["files_touched"] == conv.changed_paths
+    assert (store.repo_root / "hidden.md").read_text(encoding="utf-8") == "text\n"
+
+
+def test_acceptance_timeout_stops_descendants_before_publishing_completion(store, detached_worker):
+    child = (
+        "import time\n"
+        "while True:\n"
+        " with open('heartbeat', 'ab') as out: out.write(b'x')\n"
+        " time.sleep(0.04)\n"
+    )
+    parent = (
+        "import subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, '-c', {child!r}])\n"
+        "time.sleep(30)\n"
+    )
+    conv = relay.dispatch_peer(
+        store, prompt="Test timeout", background=True, timeout_sec=3, accept_cmd=[sys.executable, "-c", parent],
+    ).conversation
+    run = Thread(
+        target=worker.run_background_job,
+        args=(store.repo_root, conv.conv_id, detached_worker[conv.conv_id], FakeAdapter()),
+    )
+    run.start()
+    try:
+        beat = Path(conv.cwd) / "heartbeat"
+        deadline = time.monotonic() + 5
+        while not beat.exists() and run.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert beat.is_file(), store.get_conversation(conv.conv_id).error
+        assert store.get_conversation(conv.conv_id).status == "running"
+        before = mcp_call("trio_apply", repo_path=str(store.repo_root), conv_id=conv.conv_id)
+        assert not before["ok"] and "running" in before["error"]
+    finally:
+        run.join(timeout=10)
+    assert not run.is_alive()
+    finished = store.get_conversation(conv.conv_id)
+    assert finished.status == "done" and finished.acceptance.exit_code == 124
+    assert "timed out" in finished.acceptance.tail
+    last = beat.read_bytes()
+    time.sleep(0.2)
+    assert beat.read_bytes() == last
+    after = mcp_call("trio_apply", repo_path=str(store.repo_root), conv_id=conv.conv_id)
+    assert after["ok"] and after["files_touched"] == ["heartbeat"]
+
+
+def test_unconfirmed_acceptance_stops_patch_delivery(store, monkeypatch):
+    def unconfirmed(*args):
+        raise RuntimeError("Could not verify acceptance termination.")
+
+    monkeypatch.setattr(relay, "run_acceptance", unconfirmed)
+    conv = relay.dispatch_peer(
+        store, prompt="Change", accept_cmd=["python", "-m", "pytest"], adapter_override=FakeAdapter(edit=commit_edit),
+    ).conversation
+    assert conv.status == "failed" and conv.acceptance is None
+    result = mcp_call("trio_apply", repo_path=str(store.repo_root), conv_id=conv.conv_id)
+    assert not result["ok"] and "no confirmed completion" in result["error"]
+
+
+def test_stale_schema_defaults_and_precedence(store, monkeypatch):
+    store.init_workspace()
+    settings = store.trio_dir / "roles.toml"
+    settings.write_text(
+        "[dispatch]\nallow_unsandboxed_write = true\n[status]\nfull = true\ninclude_diff = true\n",
+        encoding="utf-8",
+    )
+    adapter = FakeAdapter("agy", response="long reply " * 80, edit=commit_edit)
+    args = {"repo_path": str(store.repo_root), "prompt": "Build", "background": False, "to": "agy"}
+    windows = SimpleNamespace(**{**vars(os), "name": "nt"})
+    with patch.object(relay, "os", windows), patch("trio_mcp.relay.get_adapter", return_value=adapter):
+        dispatched = mcp_call("trio_dispatch", **args)
+        assert dispatched["ok"]
+        assert mcp_call("trio_dispatch", **args, allow_unsandboxed_write=False)["error_code"] == "permission_denied"
+        monkeypatch.setenv("TRIO_ALLOW_UNSANDBOXED_WRITE", "false")
+        assert mcp_call("trio_dispatch", **args)["error_code"] == "permission_denied"
+        settings.unlink()
+        monkeypatch.setenv("TRIO_ALLOW_UNSANDBOXED_WRITE", "yes")
+        assert mcp_call("trio_dispatch", **args)["ok"]
+    lookup = {"repo_path": str(store.repo_root), "conv_id": dispatched["conv_id"]}
+    default = mcp_call("trio_status", **lookup)
+    assert len(default["last_response"]) == 300 and "diff_stat" not in default
+    settings.write_text("[status]\nfull = true\ninclude_diff = true\n", encoding="utf-8")
+    configured = mcp_call("trio_status", **lookup)
+    assert configured["last_response"] == adapter.response and "tracked.txt" in configured["diff_stat"]
+    monkeypatch.setenv("TRIO_INCLUDE_DIFF", "off")
+    monkeypatch.setenv("TRIO_FULL", "0")
+    env_override = mcp_call("trio_status", **lookup)
+    assert env_override == default
+    assert mcp_call("trio_status", **lookup, full=True, include_diff=True) == configured
 
 
 def test_resolve_cli_command_unwraps_npm_cmd_shim_on_windows(tmp_path, monkeypatch):

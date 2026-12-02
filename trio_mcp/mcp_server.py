@@ -9,8 +9,9 @@ from typing import Literal, Optional
 
 from mcp.server.mcpserver import MCPServer
 
-from trio_mcp.config import load_roles
+from trio_mcp.config import bool_default, load_roles, repo_settings, setting_section
 from trio_mcp.relay import (
+    apply_worktree,
     ask_peer,
     cleanup_worktree,
     dispatch_peer,
@@ -173,15 +174,24 @@ def trio_dispatch(
     effort: Optional[str] = None,
     background: bool = True,
     timeout_sec: Optional[int] = None,
-    allow_unsandboxed_write: bool = False,
+    allow_unsandboxed_write: Optional[bool] = None,
+    snapshot: Literal["head", "working"] = "head",
+    write_set: Optional[list[str]] = None,
+    write_mode: Literal["direct", "blocks"] = "direct",
+    accept_cmd: Optional[str | list[str]] = None,
 ) -> str:
     """Delegate coding and testing to a worker in an isolated Git worktree.
 
     Default role="coder" routes to Codex (`codex` in a `workspace-write` sandbox on branch
     `trio/<id>`). Returns a conv_id and worktree path once launched; poll trio_status with that
     conv_id. Set background=False only for short tasks that fit your host's tool timeout.
-    Use trio_ask for read-only advice. On native Windows, allow_unsandboxed_write opts into
-    dispatch without an OS write sandbox for non-Codex harnesses. Pass an absolute repo_path.
+    snapshot="working" includes tracked edits and reports untracked files skipped over budget.
+    write_set lists preferred repo-relative globs. write_mode="blocks" runs the harness read-only
+    and applies file blocks, with warnings for scope violations. accept_cmd is an argument list
+    or shell-quoted string run directly on the host in the worker's directory.
+    Windows permits direct writes for Claude and Antigravity with a warning by default.
+    Set allow_unsandboxed_write=False to opt out.
+    Pass an absolute repo_path.
     """
     store = _get_store(repo_path)
     out = dispatch_peer(
@@ -194,6 +204,10 @@ def trio_dispatch(
         background=background,
         timeout_sec=timeout_sec,
         allow_unsandboxed_write=allow_unsandboxed_write,
+        snapshot=snapshot,
+        write_set=write_set,
+        write_mode=write_mode,
+        accept_cmd=accept_cmd,
     )
     return json.dumps(
         {
@@ -203,6 +217,8 @@ def trio_dispatch(
             "pid": out.conversation.pid,
             "worktree_path": out.conversation.worktree_path,
             "branch_name": out.conversation.branch_name,
+            "warnings": out.conversation.warnings,
+            "snapshot_skipped_paths": out.conversation.snapshot_skipped_paths,
             **_execution_fields(out),
             "diff_stat": out.diff_stat,
             "diff_excerpt": out.diff_excerpt,
@@ -223,12 +239,15 @@ def trio_review(
     effort: Optional[str] = None,
     background: bool = False,
     timeout_sec: Optional[int] = None,
+    files: Optional[list[str]] = None,
+    baseline_dir: Optional[str] = None,
 ) -> str:
     """Get an independent zero-context code review of repository changes or a worker's worktree diff.
 
     Default role="reviewer" routes to Codex at `high` effort. The verdict is PASS, REVISE, or UNKNOWN. Address
     concrete findings and pass the same target_conv_id for the next round. Set background=True
-    to check the verdict via trio_status. Pass an absolute repo_path.
+    to check the verdict via trio_status. Set files to review explicit paths, including untracked
+    files, and baseline_dir to compare them against copies in that directory. Pass an absolute repo_path.
     """
     store = _get_store(repo_path)
     out = review_diff(
@@ -240,6 +259,8 @@ def trio_review(
         effort=effort,
         background=background,
         timeout_sec=timeout_sec,
+        files=files,
+        baseline_dir=baseline_dir,
     )
     return json.dumps(
         {
@@ -291,8 +312,8 @@ def trio_status(
     limit: int = 15,
     wait_sec: int = 0,
     tail_lines: int = 0,
-    include_diff: bool = False,
-    full: bool = False,
+    include_diff: Optional[bool] = None,
+    full: Optional[bool] = None,
 ) -> str:
     """Check worker progress or retrieve a conversation's response and diff by conv_id.
 
@@ -303,6 +324,12 @@ def trio_status(
     """
     store = _get_store(repo_path)
     if conv_id:
+        if include_diff is None or full is None:
+            settings = setting_section(repo_settings(store.repo_root), "status")
+            if include_diff is None:
+                include_diff = bool_default("include_diff", settings.get("include_diff", False))
+            if full is None:
+                full = bool_default("full", settings.get("full", False))
         conv = (
             wait_for_conversation(store, conv_id, wait_sec)
             if wait_sec > 0
@@ -323,9 +350,31 @@ def trio_status(
     for conv in store.list_conversations(limit=limit):
         conv = refresh_worker_status(store, conv)
         row = conv.model_dump(include=compact)
+        if conv.warnings:
+            row["warnings"] = conv.warnings
         row["last_summary"] = (conv.last_response or conv.last_summary)[:200]
         convs.append(row)
     return json.dumps({"conversations": convs}, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+@_handle_tool_errors
+def trio_apply(
+    conv_id: str,
+    mode: Literal["patch"] = "patch",
+    repo_path: str = ".",
+    allow_outside: bool = False,
+) -> str:
+    """Apply a finished worker's patch to the caller's working tree after a conflict check.
+
+    The patch includes committed, uncommitted and untracked changes since dispatch.
+    Returns files_touched. Set allow_outside=True to override write_set violations.
+    Pass the original absolute repo_path.
+    """
+    return json.dumps(
+        apply_worktree(_get_store(repo_path), conv_id, mode=mode, allow_outside=allow_outside),
+        ensure_ascii=False, indent=2,
+    )
 
 
 @mcp.tool()

@@ -20,6 +20,7 @@ from trio_mcp.adapters import AgyAdapter, ClaudeAdapter, CodexAdapter
 from trio_mcp.adapters.process import resolve_cli_command
 from trio_mcp.config import load_roles
 from trio_mcp.relay import (
+    apply_worktree,
     ask_peer,
     cleanup_worktree,
     dispatch_peer,
@@ -29,6 +30,7 @@ from trio_mcp.relay import (
     review_diff,
 )
 from trio_mcp.store import TrioStore
+from trio_mcp.workspace import git_environment
 
 app = typer.Typer(
     help="trio-mcp: Lightweight three-harness MCP bridge (Claude Code, Codex, Antigravity).",
@@ -88,7 +90,7 @@ def doctor(json_out: bool = typer.Option(False, "--json", help="Print JSON outpu
     git_path = shutil.which("git")
     git_ver = ""
     if git_path:
-        p = subprocess.run([git_path, "--version"], capture_output=True, text=True, check=False)
+        p = subprocess.run([git_path, "--version"], env=git_environment(), capture_output=True, text=True, check=False)
         git_ver = p.stdout.strip()
 
     tools = {"git": {"status": "OK" if git_path else "MISSING", "version": git_ver, "detail": git_path or ""}}
@@ -194,9 +196,14 @@ def dispatch(
     effort: Optional[str] = typer.Option(None, "--effort", help="Reasoning effort override."),
     model: Optional[str] = typer.Option(None, "--model", help="Optional model override."),
     bg: bool = typer.Option(False, "--bg", help="Run detached in background and return wrk_id immediately."),
-    allow_unsandboxed_write: bool = typer.Option(
-        False, "--allow-unsandboxed-write", help="Allow write dispatch to non-Codex harnesses on native Windows."
+    allow_unsandboxed_write: Optional[bool] = typer.Option(
+        None, "--allow-unsandboxed-write/--no-allow-unsandboxed-write",
+        help="Allow direct Windows writes for Claude and Antigravity (default with a warning).",
     ),
+    snapshot: str = typer.Option("head", "--snapshot", help="Start from head or include working changes."),
+    write_set: Optional[list[str]] = typer.Option(None, "--write-set", help="Allowed write glob. Repeat to add paths."),
+    write_mode: str = typer.Option("direct", "--write-mode", help="Direct edits or read-only file blocks."),
+    accept_cmd: Optional[str] = typer.Option(None, "--accept-cmd", help="Host command to run in the worker directory."),
     json_out: bool = typer.Option(False, "--json", help="Print JSON output."),
 ) -> None:
     """Dispatch coding/testing to an isolated git worktree."""
@@ -212,6 +219,10 @@ def dispatch(
         model=model,
         background=bg,
         allow_unsandboxed_write=allow_unsandboxed_write,
+        snapshot=snapshot,
+        write_set=write_set or None,
+        write_mode=write_mode,
+        accept_cmd=accept_cmd,
     )
     if json_out:
         typer.echo(out.model_dump_json(indent=2))
@@ -223,6 +234,8 @@ def dispatch(
         f"[bold]conv_id:[/bold] {c.conv_id}  [bold]harness:[/bold] {c.harness}  "
         f"[bold]status:[/bold] {c.status}  [bold]worktree:[/bold] {escape(c.worktree_path or '-')}"
     )
+    for warning in c.warnings:
+        console.print(f"[yellow]{escape(warning)}[/yellow]")
     if bg:
         if c.status in {"failed", "timeout"}:
             console.print(f"[red]Error:[/red] {escape(c.error or 'unknown error')}")
@@ -247,6 +260,8 @@ def review(
     role: Optional[str] = typer.Option("reviewer", "--role", help="Reviewer preset (default: reviewer -> codex high)."),
     to: Optional[str] = typer.Option(None, "--to", help="Harness override."),
     effort: Optional[str] = typer.Option(None, "--effort", help="Effort override."),
+    files: Optional[list[str]] = typer.Option(None, "--file", help="Explicit path to review. Repeat to add paths."),
+    baseline_dir: Optional[Path] = typer.Option(None, "--baseline-dir", help="Directory containing earlier copies."),
     json_out: bool = typer.Option(False, "--json", help="Print JSON output."),
 ) -> None:
     """Run zero-context independent code review on current repo or worker diff."""
@@ -259,6 +274,8 @@ def review(
         target_conv_id=target,
         focus=focus,
         effort=effort,
+        files=files or None,
+        baseline_dir=baseline_dir,
     )
     if json_out:
         typer.echo(out.model_dump_json(indent=2))
@@ -319,6 +336,23 @@ def diff(
     console.print(escape(stat or "(clean)"))
     if excerpt:
         console.print(escape(excerpt))
+
+
+@app.command()
+def apply(
+    conv_id: str = typer.Argument(..., help="Worker conv_id (wrk_*)."),
+    repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
+    allow_outside: bool = typer.Option(False, "--allow-outside", help="Allow patches outside the worker's write set."),
+) -> None:
+    """Apply a finished worker's patch to the caller's working tree."""
+    try:
+        result = apply_worktree(TrioStore(repo), conv_id, allow_outside=allow_outside)
+    except (KeyError, RuntimeError, ValueError) as exc:
+        console.print(f"[red]Error:[/red] {escape(str(exc))}")
+        raise typer.Exit(1) from exc
+    console.print_json(data=result)
+    if not result["ok"]:
+        raise typer.Exit(1)
 
 
 @app.command()
