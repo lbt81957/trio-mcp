@@ -4,7 +4,7 @@
 
 **Success criteria**:
 - `trio doctor --json` returns exit code `0` and `"ok": true` (Git + at least two of `claude`, `codex`, `agy` are `OK`).
-- `trio` is registered in the host's MCP config and exposes all 7 tools (`trio_roles`, `trio_ask`, `trio_reply`, `trio_dispatch`, `trio_review`, `trio_status`, `trio_cleanup`).
+- `trio` is registered in the host's MCP config and exposes all 8 tools (`trio_roles`, `trio_ask`, `trio_reply`, `trio_dispatch`, `trio_review`, `trio_status`, `trio_retry`, `trio_cleanup`).
 - A smoke test via `trio ask --json` exits `0` with `turn.ok == true` and `turn.response_text` containing `TRIO_SMOKE_OK`.
 
 **Guardrails**:
@@ -72,8 +72,8 @@
 - **IF FAIL**: Read `<repo>/.trio/logs/ask_*.stderr.log` and report the exact error.
 
 ### Step 8 — Reload & Verify Tool Discovery
-- **ACTION**: Ask the user to reload or open a new chat in `<host>`, then verify all 7 MCP tools appear:
-  `trio_roles`, `trio_ask`, `trio_reply`, `trio_dispatch`, `trio_review`, `trio_status`, `trio_cleanup`.
+- **ACTION**: Ask the user to reload or open a new chat in `<host>`, then verify all 8 MCP tools appear:
+  `trio_roles`, `trio_ask`, `trio_reply`, `trio_dispatch`, `trio_review`, `trio_status`, `trio_retry`, `trio_cleanup`.
 
 ### Step 9 — Final Report Template
 Report concisely using this structure:

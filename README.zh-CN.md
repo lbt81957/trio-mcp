@@ -1,0 +1,105 @@
+<div align="center">
+
+# trio-mcp
+
+**让 Claude Code、OpenAI Codex 与 Google Antigravity 通过 MCP 互相调用。**<br/>
+直接使用你本机已安装、已登录的官方 CLI。不需要 API Key，也不经过任何代理。
+
+[![Claude Code](https://img.shields.io/badge/Claude_Code-claude-D97757?style=flat-square)](https://docs.anthropic.com/en/docs/claude-code)
+[![OpenAI Codex](https://img.shields.io/badge/OpenAI_Codex-codex-10A37F?style=flat-square)](https://developers.openai.com/codex/cli)
+[![Google Antigravity](https://img.shields.io/badge/Antigravity-agy-4285F4?style=flat-square)](https://antigravity.google)
+[![MCP Tools](https://img.shields.io/badge/MCP-stdio_%C2%B7_8_Tools-1F2937?style=flat-square)](#mcp-工具)
+[![Python](https://img.shields.io/badge/Python-3.11+-3776AB?style=flat-square)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-6B7280?style=flat-square)](LICENSE)
+
+[English](README.md) · 简体中文
+
+</div>
+
+## 为什么用它
+
+- **一个主控，多个专长搭档。** 你在哪个 CLI 里工作，哪个就是主控。它可以找 `agy`（Gemini）讨论方案，请 `claude` 把关架构，把写代码的活交给 `codex`。
+- **隔离写代码，放在后台跑。** 每个编码任务都有自己的 `git worktree`（分支 `trio/<id>`），调用后立即返回。之后再查进度就行，长任务不会被宿主的工具调用超时打断。
+- **零上下文交叉审查。** 每次审查都开一个全新的只读会话来看 diff，第一行回复 `PASS` 或 `REVISE`。没有这一行时，结论为 `UNKNOWN`。同一目标连续两次 `REVISE`，trio 会建议交给人来决定。
+
+```mermaid
+flowchart LR
+    H["主控<br/>claude · codex · agy"] -->|stdio MCP| T["trio-mcp"]
+    T -->|"trio_ask · 只读"| S["strategist · agy"]
+    T -->|"trio_ask · 只读"| A["architect · claude"]
+    T -->|"trio_dispatch · worktree"| C["coder · codex"]
+    T -->|"trio_review · 零上下文"| R["reviewer · codex"]
+```
+
+## 快速上手
+
+需要 Python 3.11+、`git`，以及 `claude`、`codex`、`agy` 中至少两个已安装并登录。
+
+```bash
+uv tool install git+https://github.com/lbt81957/trio-mcp.git
+trio doctor                            # 检查 git 和各 CLI 的登录状态
+trio setup-mcp                         # 预览要写入的配置，不改动任何文件
+trio setup-mcp --target all --apply    # 也可以指定 --target claude | codex | antigravity
+```
+
+加上 `--apply` 后，会在各宿主注册 `trio` stdio 服务：
+
+| 宿主 | 注册方式 |
+| :--- | :--- |
+| Claude Code | `claude mcp add -s user trio -- <trio_exe> mcp` |
+| Codex | `codex mcp add trio -- <trio_exe> mcp` |
+| Antigravity | 在 `~/.gemini/config/mcp_config.json` 中写入 `mcpServers.trio` |
+
+如果用 Codex，还要在 `~/.codex/config.toml` 的 `[mcp_servers.trio]` 下加一行 `tool_timeout_sec = 900`，否则同步的 `trio_ask` / `trio_review` 可能被 Codex 中途切断。重启或新开宿主对话后，直接用自然语言下指令：
+
+> 先问问 strategist，导出接口怎么命名更直白；再派 coder 实现并补上 pytest；写完审一轮，最后把 diff 总结给我。
+
+背后会依次发生：
+
+1. `trio_ask(role="strategist")` 在空目录里以只读方式运行 `agy`。它看不到源码，所以需要的背景都要写进 prompt。
+2. `trio_dispatch(role="coder")` 新建 worktree，在后台运行 `codex`，并返回 `wrk_…` ID。
+3. 用 `trio_status(conv_id=..., wait_sec=600)` 等任务结束，再用 `trio_review(target_conv_id=...)` 审查这个 worktree 的 diff。
+4. 你核对 diff，在 worktree 里提交，执行 `git merge trio/<wrk_id>`，最后用 `trio_cleanup` 清理。
+
+也可以交给 AI 来装，把这句话发给它：`请阅读 https://github.com/lbt81957/trio-mcp/blob/main/docs/ai-install.md，按 Step 0 到 Step 9 安装、注册并自检 trio-mcp。` 不用 `uv` 时如何用 venv 安装，同一份指南里也有。
+
+## MCP 工具
+
+| 工具 | 用途 |
+| :--- | :--- |
+| `trio_ask` | 向搭档发起只读咨询（默认角色 `strategist`）。 |
+| `trio_reply` | 按 `conv_id` 接着聊，也可以让 worker 继续修改。 |
+| `trio_dispatch` | 在独立 worktree 里写代码（默认在后台运行）。 |
+| `trio_review` | 零上下文审查仓库 diff，或用 `target_conv_id` 审查某个 worker 的 worktree。 |
+| `trio_status` | 列出最近的任务，或查看单个任务：`wait_sec`（最长 600）、`tail_lines`、`full`、`include_diff`。 |
+| `trio_retry` | 用保存的原始 prompt 重跑失败或超时的任务，新 ID 通过 `retry_of` 关联原任务。 |
+| `trio_cleanup` | 清理已完成 worker 的 worktree 和分支。 |
+| `trio_roles` | 查看合并 TOML 覆盖后实际生效的角色配置。 |
+
+任务状态有 `queued`、`running`、`done`、`failed`、`timeout` 五种。查看单个任务时，还会返回 `resumable`（能否续聊）和 `response_path`（完整回复保存成的 Markdown 文件）。任务超时后，agent 已经输出的内容仍会保留。除 `trio_retry` 外，每个工具都有对应的 CLI 命令（`trio ask`、`trio dispatch --bg`、`trio status` 等）。CLI 另外提供 `trio doctor`、`trio setup-mcp` 和 `trio diff <wrk_id>`。
+
+## 角色
+
+| 角色 | 默认 CLI | 运行方式 | 默认 effort | 默认超时 |
+| :--- | :--- | :--- | :--- | :--- |
+| `strategist` | `agy` | 只读，空目录 | `medium` | 600 秒 |
+| `architect` | `claude` | 只读，仓库根目录 | `high` | 1800 秒 |
+| `reviewer` | `codex` | 只读，每次开新会话 | `high` | 1800 秒 |
+| `coder` | `codex` | `workspace-write`，独立 worktree | `xhigh` | 1800 秒 |
+
+trio 不在代码里写死模型 ID，各 CLI 使用你本地已经配置好的模型。每次调用都可以单独传 `to`、`effort`、`timeout_sec` 覆盖默认值。
+
+- **覆盖配置：** 先读 `~/.trio-mcp/roles.toml`，再读 `<repo>/.trio/roles.toml`，后者优先。合并结果可以用 `trio_roles` 查看。
+- **公共背景：** 仓库里有 `.trio/context.md` 时，trio 会把它放在每个 agent prompt 的开头，空目录里的 strategist 也会收到。
+
+## 安全模型
+
+- `ask` 和 `review` 一律只读。只有 `dispatch` 会写文件，默认只写在自己的 worktree 里。
+- 状态都存放在 `<repo>/.trio/`，并自动生成 `.gitignore`（`*`），不会污染 `git status`。每个 worker 的 `TMP`/`TEMP`/`TMPDIR` 指向 `.trio/tmp/<conv_id>/`。
+- 原生 Windows 上，`claude` 和 `agy` 没有 OS 级写沙箱，所以默认拒绝向它们派发写任务，除非你明确放行。单次放行传 `allow_unsandboxed_write=True`（CLI 用 `--allow-unsandboxed-write`）。要对某个 harness 长期放行，在 `.trio/roles.toml` 里写 `[harnesses.<name>] allow_unsandboxed_write = true`。放行后，agent 以你的用户权限运行，可能读写 worktree 之外的文件。
+- worktree 里有未提交的文件或未合入的提交时，`trio_cleanup` 会拒绝删除，除非显式传 `force=True`。
+- trio 只调用本机已安装、已登录的 CLI，不会替你登录，也不会转发凭证。
+
+---
+
+[AI 安装指南](docs/ai-install.md) · [English](README.md) · [MIT License](LICENSE)
