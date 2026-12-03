@@ -137,6 +137,7 @@ class CodexAdapter:
                 model=effective_model,
                 session_id=effective_sid,
                 response_text="\n\n".join(messages).strip(),
+                returncode=res.returncode,
                 raw_error=(
                     f"codex timed out after {timeout_sec}s" if res.timed_out
                     else f"codex exited {res.returncode}: {(res.stderr or res.stdout)[:500]}"
@@ -154,6 +155,7 @@ class CodexAdapter:
             model=effective_model,
             session_id=effective_sid,
             response_text=messages[-1] if messages else "",
+            returncode=res.returncode,
             duration_sec=res.duration_sec,
             stdout_log=str(res.stdout_log) if res.stdout_log else None,
             stderr_log=str(res.stderr_log) if res.stderr_log else None,

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 import tomllib
+from contextlib import closing
 from pathlib import Path
 from threading import Thread
 from types import SimpleNamespace
@@ -49,6 +50,13 @@ def git(repo, *args, check=True):
     return subprocess.run(
         ["git", "-C", str(repo), *args], check=check, capture_output=True, text=True, encoding="utf-8"
     )
+
+
+def stage_index_only_edit(repo):
+    blob = workspace.git_run(repo, "hash-object", "-w", "--stdin", data=b"staged edit only\n").stdout.strip()
+    git(repo, "update-index", "--cacheinfo", f"100644,{blob},tracked.txt")
+    assert not git(repo, "diff", "HEAD", "--", "tracked.txt").stdout
+    assert git(repo, "diff", "--cached", "--name-only").stdout.strip() == "tracked.txt"
 
 
 @pytest.fixture(autouse=True)
@@ -163,6 +171,12 @@ def test_legacy_sqlite_schema_migrates_without_losing_records(store):
             "VALUES ('old', 'codex', 'ask', ?, 'old-session', 'then', 'then')",
             (str(store.repo_root),),
         )
+
+    before = store.db_path.read_bytes()
+    status = mcp_call("trio_status", conv_id="old", repo_path=str(store.repo_root))
+    assert status["remote_session_id"] == "old-session"
+    assert store.db_path.read_bytes() == before
+    assert list(store.trio_dir.iterdir()) == [store.db_path]
 
     conv = store.get_conversation("old")
     assert conv.remote_session_id == "old-session"
@@ -416,6 +430,175 @@ def test_background_ask_runs_read_only_with_timeout(store, detached_worker):
     assert adapter.calls[0]["timeout_sec"] == 420
 
 
+@pytest.mark.parametrize("background", [False, True])
+def test_agy_empty_success_exposes_exit_code_and_both_streams(store, detached_worker, background):
+    events = [
+        {"event": "step_update", "step_update": {
+            "step_type": "agent_response", "step_index": 1, "text_delta": "Earlier progress only.",
+        }},
+        {"event": "result", "result": {
+            "status": "SUCCESS", "response": "", "conversation_id": "agy-remote",
+            "denied_actions": [{"action": "write_file", "display_name": "Edit"}],
+        }},
+    ]
+    stdout = "truncated prefix " + "a" * 2000 + "\n" + "\n".join(json.dumps(event) for event in events)
+    stderr = 'jetski: no output produced; "write_file" was auto-denied.'
+    helper = f"import sys; print({stdout!r}); print({stderr!r}, file=sys.stderr)"
+
+    def run(*, argv, **kwargs):
+        prompt = next(arg for arg in argv if arg.startswith("-p="))
+        assert '读这篇论文 "A"。\n查全文' in prompt
+        assert "search_web and read_url_content" in prompt
+        assert "--sandbox" in argv
+        scratch = kwargs["cwd"]
+        settings = json.loads(argv[argv.index("--settings") + 1])
+        assert settings == {"permissions": {"allow": [f"write_file({scratch.as_posix()})"]}}
+        assert scratch.parent == store.scratch_ctx_dir
+        assert kwargs["extra_env"] == dict.fromkeys(("TMP", "TEMP", "TMPDIR"), str(scratch))
+        assert scratch.as_posix() in prompt
+        agy_log = Path(argv[argv.index("--log-file") + 1])
+        assert agy_log.parent == store.logs_dir
+        agy_log.write_text("Preserved CLI diagnostic", encoding="utf-8")
+        return run_cli_subprocess(argv=[sys.executable, "-c", helper], **kwargs)
+
+    repo_path = str(store.repo_root)
+    with (
+        patch.object(agy, "_find_agy_binary", return_value="agy"),
+        patch.object(agy, "run_cli_subprocess", side_effect=run),
+    ):
+        asked = mcp_call(
+            "trio_ask", repo_path=repo_path, prompt='读这篇论文 "A"。\n查全文', background=background,
+        )
+        conv_id = asked["conv_id"]
+        if background:
+            job = detached_worker[conv_id]
+            assert worker.run_background_job(store.repo_root, conv_id, job) == 1
+            assert json.loads(job.read_text(encoding="utf-8"))["status"] == "failed"
+        else:
+            assert (asked["ok"], asked["status"], asked["error_code"]) == (False, "failed", "empty_response")
+
+    status = mcp_call("trio_status", conv_id=conv_id, repo_path=repo_path, tail_lines=1)
+    assert (status["status"], status["error_code"], status["last_response"]) == ("failed", "empty_response", "")
+    assert status["remote_session_id"] == "agy-remote"
+    for diagnostic in (status["error"], status["log_tail"]):
+        assert "exit code 0" in diagnostic
+        assert '"status": "SUCCESS", "response": ""' in diagnostic
+        assert stderr in diagnostic
+        assert "truncated prefix" not in diagnostic
+        assert "agy denied_actions: write_file" in diagnostic
+        assert "agy CLI log: " in diagnostic
+    agy_log = store.logs_dir / f"ask_{conv_id}.agy.log"
+    assert str(agy_log) in status["error"]
+    assert agy_log.read_text(encoding="utf-8") == "Preserved CLI diagnostic"
+
+
+@pytest.mark.parametrize("worktree", [False, True])
+@pytest.mark.parametrize("has_edit", [False, True])
+def test_dispatch_empty_response_requires_a_diff(store, worktree, has_edit):
+    (store.repo_root / "tracked.txt").write_text("Pre-existing edit\n", encoding="utf-8")
+
+    def edit(cwd):
+        (cwd / "tracked.txt").write_text("Worker edit\n", encoding="utf-8")
+
+    adapter = FakeAdapter(response=" \n\t", edit=edit if has_edit else None)
+    repo_path = str(store.repo_root)
+    with patch("trio_mcp.relay.get_adapter", return_value=adapter):
+        result = mcp_call(
+            "trio_dispatch", prompt="Edit", worktree=worktree, repo_path=repo_path, background=False,
+        )
+    status = mcp_call("trio_status", conv_id=result["conv_id"], repo_path=repo_path)
+    assert status["diff_status"] == ("changed" if has_edit else "clean")
+    warned = any(warning.startswith("empty_response_unverified") for warning in result["warnings"])
+    assert warned == (not worktree)
+    if has_edit:
+        assert (result["status"], result["error_code"], status["changed_paths"]) == ("done", None, ["tracked.txt"])
+        retry = mcp_call("trio_retry", conv_id=result["conv_id"], repo_path=repo_path)
+        assert retry["error_code"] == "invalid_argument"
+    elif not worktree:
+        assert (result["status"], result["error_code"], status["changed_paths"]) == ("done", None, [])
+    else:
+        assert (result["status"], result["error_code"], status["changed_paths"]) == ("failed", "empty_response", [])
+
+
+@pytest.mark.parametrize("edit", ["ignored", "index"])
+def test_in_place_empty_response_keeps_diagnostics_and_blocks_retry(store, edit):
+    repo = store.repo_root
+    (repo / ".git/info/exclude").write_text("local.ignored\n", encoding="utf-8")
+    stdout = store.trio_dir / "captured.stdout"
+    stderr = store.trio_dir / "captured.stderr"
+    turn = TurnResult(
+        adapter_name="codex", ok=True, returncode=0, stdout_log=str(stdout), stderr_log=str(stderr),
+    )
+
+    def run(**kwargs):
+        if edit == "ignored":
+            (repo / "local.ignored").write_text("ignored work\n", encoding="utf-8")
+        else:
+            stage_index_only_edit(repo)
+        stdout.write_text("stdout marker\n", encoding="utf-8")
+        stderr.write_text("stderr marker\n", encoding="utf-8")
+        return turn
+
+    adapter = FakeAdapter()
+    with (
+        patch("trio_mcp.relay.get_adapter", return_value=adapter),
+        patch.object(adapter, "run_turn", side_effect=run) as run_turn,
+    ):
+        result = mcp_call("trio_dispatch", prompt="Edit", worktree=False, repo_path=str(repo), background=False)
+        status = mcp_call("trio_status", conv_id=result["conv_id"], repo_path=str(repo), tail_lines=5)
+        retried = mcp_call("trio_retry", conv_id=result["conv_id"], repo_path=str(repo), background=False)
+    assert (result["status"], result["error_code"], result["diff_status"]) == ("done", None, "clean")
+    assert status["warnings"] == result["warnings"] and status["changed_paths"] == []
+    diagnostic = status["log_tail"]
+    assert diagnostic in result["warnings"] and diagnostic.startswith("empty_response_unverified")
+    assert all(text in diagnostic for text in ("exit code 0", "stdout marker", "stderr marker"))
+    assert retried["error_code"] == "invalid_argument" and "Inspect the checkout" in retried["error"]
+    assert run_turn.call_count == 1
+
+
+def test_worktree_index_only_change_counts_as_output(store):
+    out = relay.dispatch_peer(store, prompt="Stage", adapter_override=FakeAdapter(response="", edit=stage_index_only_edit))
+    conv = out.conversation
+    assert (conv.status, conv.error_code, conv.diff_status) == ("done", None, "changed")
+    assert conv.changed_paths == ["tracked.txt"]
+    assert conv.diff_stat == conv.diff_excerpt == ""
+
+
+@pytest.mark.parametrize("locked_when", ["before", "after"])
+def test_dispatch_does_not_fail_on_empty_response_when_diff_is_unknown(store, monkeypatch, locked_when):
+    tracked = store.repo_root / "tracked.txt"
+    edited = False
+    original_open = Path.open
+
+    def edit(cwd):
+        nonlocal edited
+        (cwd / "tracked.txt").write_text("real change\n", encoding="utf-8")
+        edited = True
+
+    def open_with_lock(path, mode="r", *args, **kwargs):
+        if path == tracked and mode == "rb" and edited == (locked_when == "after"):
+            raise PermissionError("simulated locked tracked file")
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_with_lock)
+    adapter = FakeAdapter(response="", edit=edit)
+    repo_path = str(store.repo_root)
+    with patch("trio_mcp.relay.get_adapter", return_value=adapter):
+        result = mcp_call(
+            "trio_dispatch", prompt="Edit", worktree=False, repo_path=repo_path, background=False,
+        )
+    assert tracked.read_text(encoding="utf-8") == "real change\n"
+    assert (result["status"], result["error_code"], result["diff_status"]) == ("done", None, "unknown")
+    status = mcp_call("trio_status", conv_id=result["conv_id"], repo_path=repo_path)
+    assert status["diff_status"] == "unknown"
+    assert any("Could not determine dispatch diff" in warning for warning in status["warnings"])
+
+
+def test_short_nonempty_ask_response_is_successful(store):
+    outcome = relay.ask_peer(store, prompt="Confirm", adapter_override=FakeAdapter(response="好"))
+    assert (outcome.conversation.status, outcome.conversation.last_response) == ("done", "好")
+
+
 @pytest.mark.parametrize("mode,sandbox", [("ask", "read-only"), ("dispatch", "workspace-write")])
 def test_background_reply_resumes_session(store, detached_worker, mode, sandbox):
     adapter = FakeAdapter("codex")
@@ -482,12 +665,13 @@ def test_status_waits_for_completion_and_tails_latest_log(store, detached_worker
     assert status["timeout_sec"] == 420
 
 
-@pytest.mark.parametrize("requested,expected", [(-1, 0), (2, 2), (600, 600), (999, 600)])
+@pytest.mark.parametrize("requested,expected", [(-1, 0), (2, 2), (110, 110), (600, 110), (999, 110)])
 def test_wait_for_conversation_bounds_elapsed_time(store, monkeypatch, requested, expected):
     conv = save_running(store, "wrk_wait")
     intervals = []
     monkeypatch.setattr(relay, "time", SimpleNamespace(monotonic=lambda: sum(intervals), sleep=intervals.append))
-    assert relay.wait_for_conversation(store, conv.conv_id, requested).status == "running"
+    status = mcp_call("trio_status", conv_id=conv.conv_id, repo_path=str(store.repo_root), wait_sec=requested)
+    assert status["status"] == "running"
     assert intervals == [1] * expected
 
 
@@ -506,10 +690,119 @@ def test_claude_read_only_cli_arguments(tmp_path):
         [
             "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
             "--permission-mode", "dontAsk",
-            "--tools", "Read,Grep,Glob", "--allowedTools", "Read,Grep,Glob",
+            "--tools", "Read,Grep,Glob,WebFetch,WebSearch",
+            "--allowedTools", "Read,Grep,Glob,WebFetch,WebSearch,mcp__trio__trio_status",
             "--effort", "high",
         ],
     )
+
+
+def test_claude_dispatch_approves_bash_and_preserves_scoped_reads(store, tmp_path, detached_worker):
+    directory = tmp_path / "external inputs"
+    directory.mkdir()
+    repo_path = str(store.repo_root)
+    reply_ok = ProcessResult(0, '{"type":"result","result":"Completed","session_id":"remote"}', "", 0)
+    reply_failed = ProcessResult(1, "", "CLI failure", 0)
+    results = iter([reply_ok, reply_failed, reply_ok])
+    settings_paths = []
+    settings_seen = []
+
+    def run_with_settings(**kwargs):
+        argv = kwargs["argv"]
+        path = Path(argv[argv.index("--settings") + 1])
+        settings_paths.append(path)
+        settings_seen.append(json.loads(path.read_text(encoding="utf-8")))
+        return next(results)
+
+    with (
+        patch.object(claude, "resolve_cli_command", side_effect=lambda name, args: ([name, *args], name)),
+        patch.object(claude, "run_cli_subprocess", side_effect=run_with_settings) as run,
+    ):
+        launched = mcp_call(
+            "trio_dispatch", prompt="Read these inputs and edit the project", repo_path=repo_path,
+            role="architect", allow_unsandboxed_write=True, extra_read_dirs=[str(directory)],
+        )
+        conv_id = launched["conv_id"]
+        assert worker.run_background_job(store.repo_root, conv_id, detached_worker[conv_id]) == 0
+        status = mcp_call("trio_status", conv_id=conv_id, repo_path=repo_path)
+        assert status["extra_read_dirs"] == [str(directory)]
+
+        failed = mcp_call("trio_reply", conv_id=conv_id, message="Continue", repo_path=repo_path)
+        assert failed["status"] == "failed"
+        retried = mcp_call("trio_retry", conv_id=conv_id, repo_path=repo_path, background=False)
+        assert (retried["status"], retried["retry_of"]) == ("done", conv_id)
+
+    suffix = directory.as_posix().split(":", 1)[-1]
+    prefix = f"//{directory.drive[0].lower()}" if directory.drive else "/"
+    path_rule = prefix + suffix
+    for call, settings in zip(run.call_args_list, settings_seen, strict=True):
+        argv = call.kwargs["argv"]
+        assert argv[argv.index("--permission-mode") + 1] == "acceptEdits"
+        assert argv[argv.index("--allowedTools") + 1] == "Bash"
+        assert "--add-dir" not in argv
+        assert "--tools" not in argv
+        assert "--dangerously-skip-permissions" not in argv
+        assert settings == {"permissions": {
+            "allow": [f"Read({path_rule})", f"Read({path_rule}/**)"],
+            "deny": [f"Edit({path_rule})", f"Edit({path_rule}/**)"],
+        }}
+        assert f"read-only input, including when using Bash:\n{directory}" in call.kwargs["stdin_text"]
+    assert len(settings_paths) == 3 and not any(path.exists() for path in settings_paths)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires a real Windows command processor")
+@pytest.mark.parametrize("suffix", [".cmd", ".bat"])
+def test_claude_settings_survive_a_real_windows_batch_launcher(tmp_path, monkeypatch, suffix):
+    launcher_dir = tmp_path / "Bash bridge &(tools)"
+    settings_dir = tmp_path / "temp &(input)"
+    inputs = tmp_path / "reports &(source)"
+    for directory in (launcher_dir, settings_dir, inputs):
+        directory.mkdir()
+    script = launcher_dir / "inspect_settings.py"
+    script.write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "path = Path(sys.argv[sys.argv.index('--settings') + 1])\n"
+        "payload = [str(path), json.loads(path.read_text(encoding='utf-8')), sys.stdin.read()]\n"
+        "print(json.dumps({'type': 'result', 'result': json.dumps(payload)}))\n",
+        encoding="utf-8",
+    )
+    (launcher_dir / f"claude{suffix}").write_text(
+        '@"%TRIO_TEST_BATCH_PYTHON%" "%~dp0inspect_settings.py" %*\n', encoding="utf-8",
+    )
+    monkeypatch.setenv("PATH", str(launcher_dir) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("TRIO_TEST_BATCH_PYTHON", sys.executable)
+    turn = claude.ClaudeAdapter().run_turn(
+        prompt="Read A & B.", cwd=tmp_path, sandbox="workspace-write",
+        extra_read_dirs=[str(inputs)], extra_env={"TMP": str(settings_dir)}, logs_dir=tmp_path,
+        run_id="batch-settings",
+    )
+    assert turn.ok, turn.raw_error
+    path, settings, prompt = json.loads(turn.response_text)
+    assert Path(path).parent == settings_dir and not Path(path).exists()
+    assert prompt == "Read A & B."
+    pattern = f"//{inputs.drive[0].lower()}{inputs.as_posix()[2:]}"
+    assert settings == {"permissions": {
+        "allow": [f"Read({pattern})", f"Read({pattern}/**)"],
+        "deny": [f"Edit({pattern})", f"Edit({pattern}/**)"],
+    }}
+
+
+@pytest.mark.parametrize("case", ["relative", "missing", "overlap", "blocks", "other_harness"])
+def test_dispatch_rejects_unusable_extra_read_dirs(store, tmp_path, case):
+    directory = tmp_path / "inputs"
+    directory.mkdir()
+    paths = {
+        "relative": "relative/dir", "missing": str(tmp_path / "missing"), "overlap": str(store.repo_root),
+    }
+    out = mcp_call(
+        "trio_dispatch", prompt="Test", repo_path=str(store.repo_root), worktree=False,
+        to="agy" if case == "other_harness" else "claude",
+        write_mode="blocks" if case == "blocks" else "direct",
+        extra_read_dirs=[paths.get(case, str(directory))],
+    )
+    assert out["error_code"] == "invalid_argument"
+    assert store.list_conversations() == []
 
 
 def test_process_timeout_and_missing_cwd(tmp_path):
@@ -544,6 +837,10 @@ def test_mcp_server_tools_and_structured_errors(store):
 
     roles_data = mcp_call("trio_roles", repo_path=str(store.repo_root))
     assert set(roles_data["roles"]) >= {"strategist", "architect", "reviewer", "coder"}
+    assert set(roles_data["harnesses"]) == {"agy", "claude", "codex"}
+    for role in roles_data["roles"].values():
+        assert role["web"] is roles_data["harnesses"][role["harness"]]["web"] is True
+    assert "WebFetch" in roles_data["harnesses"]["claude"]["web_detail"]
 
     err = mcp_call("trio_status", conv_id="conv_does_not_exist", repo_path=str(store.repo_root))
     assert err["ok"] is False and err["error_code"] == "not_found"
@@ -739,12 +1036,71 @@ def test_legacy_statuses_are_normalized_on_read(store):
                 (status, error, conv.conv_id),
             )
     args = {"repo_path": str(store.repo_root)}
-    active = mcp_call("trio_status", conv_id="legacy_active", **args)
+    active = mcp_call("trio_status", conv_id="legacy_active", full=True, **args)
     assert active["status"] == "done" and active["resumable"]
-    assert Path(active["response_path"]).read_text(encoding="utf-8") == "old output"
+    assert active["last_response"] == "old output"
+    assert not store.responses_dir.exists()
     cleaned = mcp_call("trio_status", conv_id="legacy_cleaned", **args)
     assert cleaned["status"] == "done" and not cleaned["resumable"]
     assert mcp_call("trio_status", conv_id="legacy_timeout", **args)["status"] == "timeout"
+
+
+@pytest.mark.parametrize("has_trio_directory", [False, True])
+def test_status_does_not_initialize_missing_state(store, has_trio_directory):
+    if has_trio_directory:
+        store.trio_dir.mkdir()
+    repo_path = str(store.repo_root)
+    assert mcp_call("trio_status", repo_path=repo_path) == {"conversations": []}
+    assert mcp_call("trio_status", conv_id="missing", repo_path=repo_path)["error_code"] == "not_found"
+    cli_result = CliRunner().invoke(cli.app, ["status", "--repo", repo_path])
+    assert cli_result.exit_code == 0
+    assert store.trio_dir.exists() is has_trio_directory
+    if has_trio_directory:
+        assert list(store.trio_dir.iterdir()) == []
+
+
+def test_status_projects_orphan_without_writing_state_or_logs(store, monkeypatch):
+    conv = save_running(store, "wrk_orphan", pid=123)
+    conv.run_id = "dispatch_wrk_orphan"
+    store.save_conversation(conv)
+    job = store.logs_dir / "wrk_orphan.job.json"
+    job.write_text('{"status":"running"}', encoding="utf-8")
+    before = {entry: entry.read_bytes() for entry in store.trio_dir.rglob("*") if entry.is_file()}
+    monkeypatch.setattr(relay, "is_pid_alive", lambda pid: False)
+
+    docs = {"repo_path": str(store.repo_root)}
+    detail = mcp_call("trio_status", conv_id=conv.conv_id, wait_sec=1, **docs)
+    listing = mcp_call("trio_status", **docs)
+    assert detail["status"] == listing["conversations"][0]["status"] == "failed"
+    assert "orphaned" in detail["error"]
+    assert {entry: entry.read_bytes() for entry in store.trio_dir.rglob("*") if entry.is_file()} == before
+    assert store.get_conversation(conv.conv_id).status == "running"
+
+
+def test_status_reads_checkpointed_legacy_wal_without_creating_sidecars(store):
+    conv = save_running(store, "wrk_legacy_wal")
+    with closing(sqlite3.connect(store.db_path)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    before = {entry: entry.read_bytes() for entry in store.trio_dir.iterdir() if entry.is_file()}
+    assert not any(path.name.endswith(("-wal", "-shm")) for path in before)
+    project = {"repo_path": str(store.repo_root)}
+    assert mcp_call("trio_status", conv_id=conv.conv_id, **project)["status"] == "running"
+    assert mcp_call("trio_status", **project)["conversations"][0]["conv_id"] == conv.conv_id
+    assert {entry: entry.read_bytes() for entry in store.trio_dir.iterdir() if entry.is_file()} == before
+
+
+def test_status_does_not_checkpoint_an_active_legacy_wal(store):
+    conv = save_running(store, "wrk_legacy_writer")
+    with closing(sqlite3.connect(store.db_path)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        writer.execute("UPDATE conversations SET last_summary='uncheckpointed' WHERE conv_id=?", (conv.conv_id,))
+        writer.commit()
+        before = {entry: entry.read_bytes() for entry in store.trio_dir.iterdir() if entry.is_file()}
+        assert any(path.name.endswith("-wal") and data for path, data in before.items())
+        result = mcp_call("trio_status", conv_id=conv.conv_id, repo_path=str(store.repo_root))
+        assert result["error_code"] == "operation_failed"
+        assert {entry: entry.read_bytes() for entry in store.trio_dir.iterdir() if entry.is_file()} == before
+    assert mcp_call("trio_status", conv_id=conv.conv_id, repo_path=str(store.repo_root))["last_summary"] == "uncheckpointed"
 
 
 @pytest.mark.parametrize("status", ["done", "failed", "timeout"])
@@ -821,13 +1177,151 @@ def test_detached_worker_passes_temp_to_the_cli_and_publishes_completion(store, 
 
 def test_retry_can_recover_a_legacy_background_prompt(store):
     conv = save_running(store, "wrk_legacy")
+    conv.mode = "ask"
+    store.save_conversation(conv)
     store.fail_running_worker(conv.conv_id, None, "failed")
-    job = store.logs_dir / f"{conv.conv_id}.job.json"
+    job = store.logs_dir / f"ask_{conv.conv_id}.job.json"
     job.write_text(json.dumps({"prompt": "Recover me"}), encoding="utf-8")
     adapter = FakeAdapter()
     retry = relay.retry_peer(store, conv_id=conv.conv_id, background=False, adapter_override=adapter)
     assert retry.conversation.retry_of == conv.conv_id
     assert adapter.calls[0]["prompt"] == "Recover me"
+
+
+def test_retry_replays_legacy_done_ask_with_empty_response(store):
+    now = utc_now_iso()
+    conv = ConversationRecord(
+        conv_id="conv_legacy_empty", harness="agy", role="strategist", mode="ask",
+        cwd=str(store.repo_root), status="done", remote_session_id="old-agy-session",
+        clean_context=True, created_at=now, updated_at=now,
+    )
+    store.save_conversation(conv)
+    job = store.logs_dir / f"ask_{conv.conv_id}.job.json"
+    job.write_text(json.dumps({"prompt": "Read this source"}), encoding="utf-8")
+
+    adapter = FakeAdapter("agy")
+    with patch("trio_mcp.relay.get_adapter", return_value=adapter):
+        retry = mcp_call("trio_retry", conv_id=conv.conv_id, background=False, repo_path=str(store.repo_root))
+    assert (retry["retry_of"], retry["status"], retry["error_code"]) == (conv.conv_id, "done", None)
+    assert retry["conv_id"] != conv.conv_id
+    assert (adapter.calls[0]["prompt"], adapter.calls[0]["session_id"]) == ("Read this source", None)
+    assert store.get_conversation(conv.conv_id) == conv
+
+
+@pytest.mark.parametrize("status", ["done", "failed"])
+def test_retry_rejects_legacy_in_place_dispatch_with_unrecorded_changes(store, status):
+    conv = save_running(store, "wrk_legacy_edits")
+    conv.status = status
+    conv.original_prompt = "Repeat only if safe"
+    store.save_conversation(conv)
+    with closing(sqlite3.connect(store.db_path)) as conn, conn:
+        conn.execute("UPDATE conversations SET dispatch_details=NULL WHERE conv_id=?", (conv.conv_id,))
+    path = store.repo_root / "tracked.txt"
+    path.write_text("previous worker edits\n", encoding="utf-8")
+    adapter = FakeAdapter()
+    with patch("trio_mcp.relay.get_adapter", return_value=adapter):
+        retry = mcp_call("trio_retry", conv_id=conv.conv_id, background=False, repo_path=str(store.repo_root))
+    assert retry["error_code"] == "invalid_argument"
+    assert "Cannot retry in-place dispatch" in retry["error"] and "Inspect the checkout" in retry["error"]
+    assert adapter.calls == [] and len(store.list_conversations()) == 1
+    assert path.read_text(encoding="utf-8") == "previous worker edits\n"
+
+
+def test_retry_accepts_a_worktree_dispatch_with_a_verified_clean_diff(store):
+    (store.repo_root / "tracked.txt").write_text("snapshot content\n", encoding="utf-8")
+    first = relay.dispatch_peer(
+        store, prompt="Original prompt", snapshot="working", adapter_override=FakeAdapter(response=""),
+    ).conversation
+    assert (first.status, first.diff_status) == ("failed", "clean")
+    assert first.snapshot_sha != first.base_sha
+    adapter = FakeAdapter()
+    retried = relay.retry_peer(store, conv_id=first.conv_id, background=False, adapter_override=adapter).conversation
+    assert (retried.status, retried.retry_of) == ("done", first.conv_id)
+    assert adapter.calls[0]["prompt"] == "Original prompt"
+    assert adapter.calls[0]["session_id"] is None
+
+
+@pytest.mark.parametrize("status", ["failed", "timeout", "done"])
+def test_retry_rejects_clean_in_place_dispatch_regardless_of_status(store, status):
+    conv = relay.dispatch_peer(
+        store, prompt="Original", use_worktree=False, adapter_override=FakeAdapter(response=""),
+    ).conversation
+    conv.status = status
+    store.save_conversation(conv)
+    with patch("trio_mcp.relay.get_adapter") as adapter:
+        result = mcp_call("trio_retry", conv_id=conv.conv_id, repo_path=str(store.repo_root), background=False)
+    assert result["error_code"] == "invalid_argument" and "Inspect the checkout" in result["error"]
+    adapter.assert_not_called()
+
+
+@pytest.mark.parametrize("problem", ["saved", "unverified", "index", "untracked", "unstaged"])
+def test_retry_requires_both_saved_and_current_worktree_to_be_clean(store, problem):
+    def fail(**kwargs):
+        if problem == "saved":
+            (kwargs["cwd"] / "tracked.txt").write_text("partially finished edit\n", encoding="utf-8")
+        return TurnResult(adapter_name="codex", ok=False, raw_error="Previous failure")
+
+    adapter = FakeAdapter()
+    with patch.object(adapter, "run_turn", side_effect=fail):
+        first = relay.dispatch_peer(store, prompt="Original", adapter_override=adapter).conversation
+    cwd = Path(first.cwd)
+    assert first.status == "failed"
+    if problem == "saved":
+        assert first.diff_status == "changed"
+        (cwd / "tracked.txt").write_bytes((store.repo_root / "tracked.txt").read_bytes())
+        assert not git(cwd, "status", "--porcelain", "--untracked-files=all").stdout
+    else:
+        assert first.diff_status == "clean"
+        if problem == "unverified":
+            first.diff_status = "unknown"
+            store.save_conversation(first)
+        elif problem == "index":
+            stage_index_only_edit(cwd)
+        elif problem == "untracked":
+            (cwd / "new.txt").touch()
+        elif problem == "unstaged":
+            (cwd / "tracked.txt").write_text("current edit\n", encoding="utf-8")
+
+    with patch("trio_mcp.relay.get_adapter") as launched:
+        result = mcp_call("trio_retry", conv_id=first.conv_id, repo_path=str(store.repo_root), background=False)
+    assert result["error_code"] == "invalid_argument"
+    expected_error = {
+        "saved": "saved diff contains changes",
+        "unverified": "verified clean saved diff",
+    }.get(problem, "worktree has changes")
+    assert expected_error in result["error"]
+    assert len(store.list_conversations()) == 1
+    launched.assert_not_called()
+
+
+def test_agy_clean_context_retry_gets_fresh_scratch_and_permissions(store, detached_worker):
+    failed_output = '{"event":"result","result":{"status":"SUCCESS","response":"","conversation_id":"old"}}'
+    passed_output = '{"event":"result","result":{"status":"SUCCESS","response":"Done","conversation_id":"new"}}'
+    with (
+        patch.object(agy, "_find_agy_binary", return_value="agy"),
+        patch.object(agy, "run_cli_subprocess", side_effect=[
+            ProcessResult(0, failed_output, "", 0), ProcessResult(0, passed_output, "", 0),
+        ]) as run,
+    ):
+        first = relay.ask_peer(store, prompt="Research", to="agy", clean_context=True).conversation
+        assert first.error_code == "empty_response"
+        old_scratch = Path(first.cwd)
+        (old_scratch / "original.txt").write_text("original", encoding="utf-8")
+        retry = relay.retry_peer(store, conv_id=first.conv_id).conversation
+        new_scratch = store.scratch_ctx_dir / retry.conv_id
+        assert Path(retry.cwd) == new_scratch and new_scratch != old_scratch
+        assert list(new_scratch.iterdir()) == []
+        assert worker.run_background_job(store.repo_root, retry.conv_id, detached_worker[retry.conv_id]) == 0
+
+    kwargs = run.call_args.kwargs
+    argv = kwargs["argv"]
+    assert kwargs["cwd"] == new_scratch and "--resume" not in argv
+    assert kwargs["extra_env"] == dict.fromkeys(("TMP", "TEMP", "TMPDIR"), str(new_scratch))
+    assert json.loads(argv[argv.index("--settings") + 1])["permissions"]["allow"] == [
+        f"write_file({new_scratch.as_posix()})",
+    ]
+    assert (old_scratch / "original.txt").read_text(encoding="utf-8") == "original"
+    assert store.get_conversation(retry.conv_id).remote_session_id == "new"
 
 
 def test_mcp_windows_write_opt_out_per_call_and_per_harness(store, isolated_home):
@@ -1198,17 +1692,27 @@ def test_blocks_use_read_only_cli_tools_and_save_accepted_files(store, detached_
     launched = mcp_call("trio_dispatch", **launch_args, write_set=["tracked.txt", "docs/**"], write_mode="blocks")
     conv_id = launched["conv_id"]
     assert json.loads(detached_worker[conv_id].read_text(encoding="utf-8"))["sandbox"] == "read-only"
+    settings_seen = {}
+
+    def run_with_settings(**kwargs):
+        if harness == "claude":
+            argv = kwargs["argv"]
+            path = Path(argv[argv.index("--settings") + 1])
+            settings_seen.update(json.loads(path.read_text(encoding="utf-8")))
+        return ProcessResult(0, json.dumps(event), "", 0)
+
     with (
         binary,
-        patch.object(module, "run_cli_subprocess", return_value=ProcessResult(0, json.dumps(event), "", 0)) as run,
+        patch.object(module, "run_cli_subprocess", side_effect=run_with_settings) as run,
     ):
         assert worker.run_background_job(repo, conv_id, detached_worker[conv_id], adapter_override=adapter) == 0
     argv = run.call_args.kwargs["argv"]
     if harness == "claude":
         assert argv[argv.index("--tools") + 1] == "Read,Grep,Glob"
+        assert argv[argv.index("--allowedTools") + 1] == "Read,Grep,Glob"
         assert "--strict-mcp-config" in argv and "--safe-mode" in argv
         assert argv[argv.index("--setting-sources") + 1] == "user"
-        assert json.loads(argv[argv.index("--settings") + 1])["disableAllHooks"] is True
+        assert settings_seen["disableAllHooks"] is True
     else:
         assert "--sandbox" in argv
         assert "--add-dir" not in argv

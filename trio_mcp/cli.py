@@ -204,6 +204,9 @@ def dispatch(
     write_set: Optional[list[str]] = typer.Option(None, "--write-set", help="Allowed write glob. Repeat to add paths."),
     write_mode: str = typer.Option("direct", "--write-mode", help="Direct edits or read-only file blocks."),
     accept_cmd: Optional[str] = typer.Option(None, "--accept-cmd", help="Host command to run in the worker directory."),
+    extra_read_dir: Optional[list[str]] = typer.Option(
+        None, "--extra-read-dir", help="Absolute read-only input directory for Claude file tools. Repeat to add paths.",
+    ),
     json_out: bool = typer.Option(False, "--json", help="Print JSON output."),
 ) -> None:
     """Dispatch coding/testing to an isolated git worktree."""
@@ -223,6 +226,7 @@ def dispatch(
         write_set=write_set or None,
         write_mode=write_mode,
         accept_cmd=accept_cmd,
+        extra_read_dirs=extra_read_dir,
     )
     if json_out:
         typer.echo(out.model_dump_json(indent=2))
@@ -294,8 +298,7 @@ def status(
     limit: int = typer.Option(15, "--limit", help="Max rows when listing."),
 ) -> None:
     """Show one conversation/job in detail or list recent relay records."""
-    store = TrioStore(repo)
-    store.init_workspace()
+    store = TrioStore(repo, read_only=True)
     if conv_id:
         conv = refresh_worker_status(store, store.get_conversation(conv_id))
         typer.echo(conv.model_dump_json(indent=2))

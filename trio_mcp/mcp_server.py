@@ -28,6 +28,14 @@ mcp = MCPServer("trio-mcp")
 Role = Literal["strategist", "architect", "reviewer", "coder"]
 Harness = Literal["claude", "codex", "agy"]
 
+_HARNESS_WEB = {
+    "agy": {"web": True, "web_detail": "Built-in search and URL reads, subject to Antigravity permissions."},
+    "claude": {
+        "web": True, "web_detail": "WebFetch and WebSearch when available in Claude Code. Excluded in blocks mode.",
+    },
+    "codex": {"web": True, "web_detail": "Built-in search, cached by default and configurable via web_search."},
+}
+
 _ERRORS = {
     ValueError: ("invalid_argument", "Check the arguments, repository path, and role configuration."),
     KeyError: ("not_found", "Use trio_status with the same repo_path to find a valid conversation ID."),
@@ -70,19 +78,25 @@ def _execution_fields(out) -> dict:
         "ok": conv.status in IN_PROGRESS or conv.status == "done",
         "response": conv.last_response if conv.status not in IN_PROGRESS else "",
         "error": conv.error,
+        "error_code": conv.error_code,
+        **({"diff_status": conv.diff_status, "warnings": conv.warnings} if conv.mode == "dispatch" else {}),
     }
 
 
 @mcp.tool()
 @_handle_tool_errors
 def trio_roles(repo_path: str = ".") -> str:
-    """List active role presets after merging user and repository TOML overrides.
+    """List active role presets and harness web capabilities.
 
-    This is a quick configuration lookup. Use trio_status for conversations.
+    Web support describes standard consultation. Host permissions may restrict access.
     Pass an absolute repo_path, then select a preset for trio_ask, trio_dispatch or trio_review.
     """
     roles = load_roles(_repo_root(repo_path))
-    return json.dumps({"roles": {name: cfg.model_dump() for name, cfg in roles.items()}}, ensure_ascii=False, indent=2)
+    presets = {
+        name: {**cfg.model_dump(), "web": _HARNESS_WEB.get(cfg.harness, {}).get("web", False)}
+        for name, cfg in roles.items()
+    }
+    return json.dumps({"roles": presets, "harnesses": _HARNESS_WEB}, ensure_ascii=False, indent=2)
 
 
 @mcp.tool()
@@ -179,6 +193,7 @@ def trio_dispatch(
     write_set: Optional[list[str]] = None,
     write_mode: Literal["direct", "blocks"] = "direct",
     accept_cmd: Optional[str | list[str]] = None,
+    extra_read_dirs: Optional[list[str]] = None,
 ) -> str:
     """Delegate coding and testing to a worker in an isolated Git worktree.
 
@@ -191,6 +206,7 @@ def trio_dispatch(
     or shell-quoted string run directly on the host in the worker's directory.
     Windows permits direct writes for Claude and Antigravity with a warning by default.
     Set allow_unsandboxed_write=False to opt out.
+    For direct Claude dispatch, extra_read_dirs grants scoped file-tool reads from absolute local directories.
     Pass an absolute repo_path.
     """
     store = _get_store(repo_path)
@@ -208,6 +224,7 @@ def trio_dispatch(
         write_set=write_set,
         write_mode=write_mode,
         accept_cmd=accept_cmd,
+        extra_read_dirs=extra_read_dirs,
     )
     return json.dumps(
         {
@@ -217,7 +234,6 @@ def trio_dispatch(
             "pid": out.conversation.pid,
             "worktree_path": out.conversation.worktree_path,
             "branch_name": out.conversation.branch_name,
-            "warnings": out.conversation.warnings,
             "snapshot_skipped_paths": out.conversation.snapshot_skipped_paths,
             **_execution_fields(out),
             "diff_stat": out.diff_stat,
@@ -286,9 +302,12 @@ def trio_retry(
     background: bool = True,
     repo_path: str = ".",
 ) -> str:
-    """Replay a failed or timed-out conversation's original prompt in a fresh session.
+    """Replay the original prompt of a failed, timed-out, or empty conversation in a fresh session.
 
-    Reuses its role, harness and working directory. Returns a new conv_id linked by retry_of.
+    Reuses its role and harness. Clean-context agy asks get a fresh scratch directory.
+    Dispatch retries require a worker worktree, a verified clean saved diff, and a worktree
+    that still matches its saved base, including its index and untracked files.
+    Returns a new conv_id linked by retry_of.
     Pass the same absolute repo_path used to start the original conversation.
     """
     out = retry_peer(_get_store(repo_path), conv_id=conv_id, timeout_sec=timeout_sec, background=background)
@@ -317,12 +336,14 @@ def trio_status(
 ) -> str:
     """Check worker progress or retrieve a conversation's response and diff by conv_id.
 
-    With conv_id, wait_sec waits up to 600 seconds and tail_lines returns recent log lines.
+    With conv_id, wait_sec defaults to 0 and is capped at 110 seconds per call.
+    If the worker is still running, call again with the same conv_id.
+    Use tail_lines for recent log lines or diagnostics from an empty response.
     Use full=True for the entire response and include_diff=True for stored diff details.
-    response_path points to the Markdown file written at completion.
+    response_path is the expected Markdown location. Use full=True to read the saved response from state.
     Omit conv_id to list recent summaries. Pass an absolute repo_path.
     """
-    store = _get_store(repo_path)
+    store = TrioStore(_repo_root(repo_path), read_only=True)
     if conv_id:
         if include_diff is None or full is None:
             settings = setting_section(repo_settings(store.repo_root), "status")
@@ -338,10 +359,9 @@ def trio_status(
         data = conv.model_dump(exclude=set() if include_diff else {"diff_stat", "diff_excerpt"})
         if not full:
             data["last_response"] = conv.last_response[:300]
-        response_path = store.response_path(conv.conv_id)
-        if conv.status not in IN_PROGRESS and not response_path.is_file():
-            store.write_response(conv, backfill=True)
-        data["response_path"] = str(response_path)
+        if conv.mode != "dispatch":
+            data.pop("diff_status")
+        data["response_path"] = str(store.response_path(conv.conv_id))
         if tail_lines > 0:
             data["log_tail"] = read_log_tail(store, conv, tail_lines)
         return json.dumps(data, ensure_ascii=False, indent=2)
@@ -350,6 +370,8 @@ def trio_status(
     for conv in store.list_conversations(limit=limit):
         conv = refresh_worker_status(store, conv)
         row = conv.model_dump(include=compact)
+        if conv.error_code:
+            row["error_code"] = conv.error_code
         if conv.warnings:
             row["warnings"] = conv.warnings
         row["last_summary"] = (conv.last_response or conv.last_summary)[:200]

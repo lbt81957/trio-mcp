@@ -139,6 +139,19 @@ def _terminate_process_group(proc: subprocess.Popen) -> None:
         proc.kill()
 
 
+def _windows_batch_command(argv: list[str], env: dict[str, str]) -> str:
+    # Expand literal arguments once, inside quotes, with delayed expansion disabled.
+    references = []
+    for index, arg in enumerate(argv[2:]):
+        if any(char in arg for char in '"\r\n'):
+            raise ValueError("A Windows batch launcher argument contains a quote or newline.")
+        key = f"TRIO_MCP_BATCH_ARG_{index}"
+        env[key] = arg
+        references.append(f'"%{key}%"')
+    command = " ".join(references)
+    return f'cmd.exe /d /v:off /s /c "{command}"'
+
+
 def run_cli_subprocess(
     *,
     argv: list[str],
@@ -167,17 +180,19 @@ def run_cli_subprocess(
                 stdin_file.write(stdin_text.encode("utf-8"))
                 stdin_file.flush()
                 stdin_file.seek(0)
+            env = {
+                key: value for key, value in build_clean_env(extra_env).items()
+                if not key.upper().startswith(strip_env_prefixes)
+            }
+            command = _windows_batch_command(argv, env) if os.name == "nt" and argv[:2] == ["cmd.exe", "/c"] else argv
             try:
                 proc = subprocess.Popen(
-                    argv,
+                    command,
                     cwd=str(cwd),
                     stdin=stdin_file,
                     stdout=stdout_file,
                     stderr=stderr_file,
-                    env={
-                        key: value for key, value in build_clean_env(extra_env).items()
-                        if not key.upper().startswith(strip_env_prefixes)
-                    },
+                    env=env,
                     start_new_session=os.name != "nt",
                 )
             except OSError as exc:

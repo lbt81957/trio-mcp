@@ -29,6 +29,7 @@ from trio_mcp.workspace import (
     file_fingerprints,
     forbidden_write_paths,
     git_patch,
+    git_paths,
     git_root,
     git_run as _git,
     ignored_existing_paths,
@@ -44,6 +45,8 @@ from trio_mcp.workspace import (
 
 logger = logging.getLogger(__name__)
 REVIEW_INSTRUCTION = "End your FINAL message with a first line of exactly PASS or REVISE."
+MAX_STATUS_WAIT_SEC = 110
+EMPTY_RESPONSE_UNVERIFIED = "empty_response_unverified"
 
 
 class RelayOutcome(BaseModel):
@@ -62,6 +65,7 @@ def apply_turn_result(conv: ConversationRecord, turn: TurnResult) -> None:
     conv.last_summary = (turn.response_text or turn.raw_error or "")[:300]
     conv.last_response = turn.response_text
     conv.error = turn.raw_error
+    conv.error_code = turn.error_code
     conv.updated_at = utc_now_iso()
 
 
@@ -131,13 +135,52 @@ def _comparison_base(conv: ConversationRecord) -> str:
     return conv.snapshot_sha or conv.base_sha or "HEAD"
 
 
+def _worktree_changes(cwd: Path, base: str) -> set[str]:
+    # A working file can match the base even when its staged version differs.
+    staged = git_paths(cwd, "diff", "--cached", "--name-only", "--no-renames", "--ignore-submodules=none", base, "--")
+    return set(staged) | set(changed_git_paths(cwd, base)) | set(changed_git_paths(cwd, base, "HEAD"))
+
+
 def _sandbox_for(conv: ConversationRecord) -> str:
     return "workspace-write" if conv.mode == "dispatch" and conv.write_mode == "direct" else "read-only"
+
+
+def _has_clean_diff(conv: ConversationRecord) -> bool:
+    return conv.diff_status == "clean" and not (conv.changed_paths or conv.diff_stat or conv.diff_excerpt)
+
+
+def _stream_tail(path: str | None) -> str:
+    if path is None:
+        return "(unavailable)"
+    try:
+        with Path(path).open("rb") as log:
+            size = log.seek(0, os.SEEK_END)
+            log.seek(max(0, size - 1800))
+            return log.read().decode("utf-8", errors="replace").rstrip() or "(empty)"
+    except OSError:
+        return "(unavailable)"
+
+
+def _empty_response_diagnostics(turn: TurnResult) -> str:
+    exit_code = turn.returncode if turn.returncode is not None else "unknown"
+    message = (
+        f"{turn.adapter_name} completed with an empty response (exit code {exit_code}).\n"
+        f"stdout tail:\n{_stream_tail(turn.stdout_log)}\n"
+        f"stderr tail:\n{_stream_tail(turn.stderr_log)}"
+    )
+    if turn.denied_actions:
+        message += f"\n{turn.adapter_name} denied_actions: {', '.join(dict.fromkeys(turn.denied_actions))}"
+    if turn.cli_log:
+        message += f"\n{turn.adapter_name} CLI log: {turn.cli_log}"
+    return message
 
 
 def _dispatch_prompt(prompt: str, conv: ConversationRecord) -> str:
     if conv.write_set is not None:
         prompt += f"\n\nPreferred write paths (repository-relative globs): {json.dumps(conv.write_set)}"
+    if conv.extra_read_dirs:
+        directories = "\n".join(conv.extra_read_dirs)
+        prompt += f"\n\nUse the following directories for read-only input, including when using Bash:\n{directories}"
     if conv.write_mode == "blocks":
         prompt += (
             "\n\nUse read-only tools. Return each new or updated UTF-8 text file as a complete file "
@@ -148,13 +191,26 @@ def _dispatch_prompt(prompt: str, conv: ConversationRecord) -> str:
     return prompt
 
 
+def _dispatch_file_fingerprints(conv: ConversationRecord, cwd: Path, *, before_blocks: bool = False) -> dict | None:
+    try:
+        return file_fingerprints(cwd, include_ignored=conv.write_mode == "blocks")
+    except (OSError, RuntimeError):
+        if before_blocks:
+            raise
+        logger.debug("Could not fingerprint in-place dispatch in %s", cwd, exc_info=True)
+        return None
+
+
 def _finish_dispatch(
     conv: ConversationRecord, turn: TurnResult, cwd: Path, before: dict | None, timeout: int,
 ) -> None:
     conv.changed_paths = []
+    conv.diff_stat = conv.diff_excerpt = ""
+    conv.diff_status = "unknown"
     conv.write_set_violations = []
     conv.warnings = [warning for warning in conv.warnings if not warning.startswith((
         "Write-set violations: ", "Included Git-ignored file blocks: ", "The worker returned no FILE blocks.",
+        "Could not determine dispatch diff",
     ))]
     block_paths = []
     block_diff = ""
@@ -177,16 +233,25 @@ def _finish_dispatch(
     ignored_outputs = ignored_existing_paths(cwd, conv.block_paths if conv.worktree_path else block_paths)
     if ignored_outputs:
         conv.warnings.append(f"Included Git-ignored file blocks: {', '.join(ignored_outputs)}")
-    if conv.worktree_path:
-        base = _comparison_base(conv)
-        conv.changed_paths = sorted(set(changed_git_paths(cwd, base)) | set(ignored_outputs))
-        conv.diff_stat, conv.diff_excerpt = capture_git_diff(cwd, base, ignored_outputs=ignored_outputs)
-    elif before is not None:
-        after = file_fingerprints(cwd, include_ignored=conv.write_mode == "blocks")
-        observed = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)}
-        conv.changed_paths = sorted(observed | set(block_paths))
-        conv.diff_stat = "\n".join(conv.changed_paths)
-        conv.diff_excerpt = _diff_excerpt(block_diff)
+    base = conv.snapshot_sha or conv.base_sha
+    if conv.worktree_path and base:
+        try:
+            conv.changed_paths = sorted(_worktree_changes(cwd, base) | set(ignored_outputs))
+            conv.diff_stat, conv.diff_excerpt = capture_git_diff(cwd, base, ignored_outputs=ignored_outputs)
+        except (OSError, RuntimeError) as exc:
+            logger.debug("Could not collect worktree diff in %s: %s", cwd, exc, exc_info=True)
+        else:
+            conv.diff_status = "changed" if conv.changed_paths or conv.diff_stat or conv.diff_excerpt else "clean"
+    elif not conv.worktree_path and before is not None:
+        after = _dispatch_file_fingerprints(conv, cwd)
+        if after is not None:
+            observed = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)}
+            conv.changed_paths = sorted(observed | set(block_paths))
+            conv.diff_stat = "\n".join(conv.changed_paths)
+            conv.diff_excerpt = _diff_excerpt(block_diff)
+            conv.diff_status = "changed" if conv.changed_paths else "clean"
+    if conv.diff_status == "unknown":
+        conv.warnings.append("Could not determine dispatch diff. Inspect the working directory for changes.")
     conv.write_set_violations = sorted(
         set(conv.write_set_violations) | set(outside_write_set(cwd, conv.changed_paths, conv.write_set))
     )
@@ -251,14 +316,16 @@ def _execute_turn(
     timeout = conv.timeout_sec if conv.timeout_sec is not None else _role_timeout(store, conv)
     before = None
     blocks_mode = conv.mode == "dispatch" and conv.write_mode == "blocks"
-    if conv.mode == "dispatch" and not conv.worktree_path and (conv.write_set is not None or blocks_mode):
-        before = file_fingerprints(cwd, include_ignored=blocks_mode)
+    if conv.mode == "dispatch" and not conv.worktree_path:
+        before = _dispatch_file_fingerprints(conv, cwd, before_blocks=blocks_mode)
     extra_env = {}
     try:
         if use_worker_temp:
             extra_env = {"extra_env": _worker_temp_env(store, conv.conv_id)}
         if blocks_mode and isinstance(adapter, (ClaudeAdapter, AgyAdapter)):
             extra_env["restricted_tools"] = True
+        if conv.extra_read_dirs and isinstance(adapter, ClaudeAdapter):
+            extra_env["extra_read_dirs"] = conv.extra_read_dirs
         if blocks_mode and isinstance(adapter, AgyAdapter):
             safe_workspace = store.scratch_ctx_dir / f"agy_{conv.conv_id}"
             extra_env["safe_workspace"] = safe_workspace
@@ -269,6 +336,12 @@ def _execute_turn(
                     f"Previous response:\n{conv.last_response}\n\nFollow-up:\n{prompt}"
                 )
                 session_id = None
+        if (
+            isinstance(adapter, AgyAdapter) and conv.mode == "ask" and conv.clean_context
+            and cwd.parent == store.scratch_ctx_dir and cwd.resolve() == cwd
+        ):
+            extra_env["allow_scratch_writes"] = True
+            extra_env["extra_env"] = dict.fromkeys(("TMP", "TEMP", "TMPDIR"), str(cwd))
         turn = adapter.run_turn(
             prompt=prompt,
             cwd=cwd,
@@ -295,6 +368,16 @@ def _execute_turn(
     if conv.mode == "review":
         apply_review_result(store, conv, turn, conv.review_key or f"{cwd}:HEAD")
     else:
+        if turn.ok and not turn.timed_out and not turn.response_text.strip():
+            turn.response_text = ""
+            if conv.mode == "dispatch" and not conv.worktree_path:
+                conv.warnings.append(
+                    f"{EMPTY_RESPONSE_UNVERIFIED}. Inspect the checkout for changes.\n{_empty_response_diagnostics(turn)}"
+                )
+            elif conv.mode == "ask" or (conv.worktree_path and _has_clean_diff(conv)):
+                turn.ok = False
+                turn.error_code = "empty_response"
+                turn.raw_error = _empty_response_diagnostics(turn)
         apply_turn_result(conv, turn)
     if mode == "reply":
         conv.turn_count += 1
@@ -315,6 +398,8 @@ def _run_conversation(
 ) -> RelayOutcome:
     if conv.mode == "dispatch":
         conv.acceptance = None
+        conv.diff_status = "unknown"
+        conv.warnings = [warning for warning in conv.warnings if not warning.startswith(EMPTY_RESPONSE_UNVERIFIED)]
     if background:
         return _launch_background_job(
             store, conv, prompt, run_id=run_id, sandbox=sandbox, mode=mode, session_id=session_id,
@@ -322,6 +407,7 @@ def _run_conversation(
     conv.status = "running"
     conv.pid = None
     conv.run_id = run_id
+    conv.error = conv.error_code = None
     store.save_conversation(conv, start_reply=mode == "reply")
     try:
         turn = _execute_turn(
@@ -399,7 +485,7 @@ def _launch_background_job(
     conv.status = "queued"
     conv.pid = None
     conv.run_id = run_id
-    conv.error = None
+    conv.error = conv.error_code = None
     conv.last_summary = f"Queued in background ({conv.harness}, effort={conv.effort})..."
     conv.updated_at = utc_now_iso()
     store.save_conversation(conv, start_reply=mode == "reply")
@@ -513,6 +599,21 @@ def _in_place_warnings(store: TrioStore, write_set: list[str] | None) -> list[st
     return warnings
 
 
+def _resolve_extra_read_dirs(directories: list[str], worker_dir: Path) -> list[str]:
+    resolved = []
+    for directory in directories:
+        path = Path(directory)
+        if not path.is_absolute() or path.as_posix().startswith("//"):
+            raise ValueError(f"extra_read_dirs requires an absolute local directory: {directory!r}")
+        path = path.resolve()
+        if not path.is_dir() or path.as_posix().startswith("//"):
+            raise ValueError(f"extra_read_dirs requires an existing local directory: {directory!r}")
+        if worker_dir.is_relative_to(path):
+            raise ValueError(f"extra_read_dirs cannot contain the dispatch working directory: {directory!r}")
+        resolved.append(str(path))
+    return list(dict.fromkeys(resolved))
+
+
 def dispatch_peer(
     store: TrioStore,
     *,
@@ -529,6 +630,7 @@ def dispatch_peer(
     write_set: list[str] | None = None,
     write_mode: str = "direct",
     accept_cmd: str | list[str] | None = None,
+    extra_read_dirs: list[str] | None = None,
     adapter_override: Any | None = None,
 ) -> RelayOutcome:
     """Dispatch a coding task into an isolated git worktree (sync or detached background job)."""
@@ -555,6 +657,12 @@ def dispatch_peer(
 
     conv_id = f"wrk_{uuid.uuid4().hex[:8]}"
     run_id = f"dispatch_{conv_id}"
+    read_dirs = []
+    if extra_read_dirs:
+        if harness_name != "claude" or write_mode != "direct":
+            raise ValueError("extra_read_dirs is supported for direct Claude dispatch.")
+        worker_dir = (store.worktrees_dir / conv_id).resolve() if eff_worktree else store.repo_root
+        read_dirs = _resolve_extra_read_dirs(extra_read_dirs, worker_dir)
 
     store.init_workspace()
     worktree_path: Path | None = None
@@ -591,6 +699,7 @@ def dispatch_peer(
         snapshot_skipped_paths=skipped_paths,
         write_set=write_set,
         write_mode=write_mode,
+        extra_read_dirs=read_dirs,
         warnings=warnings,
         accept_cmd=accept_cmd,
         effort=eff_effort,
@@ -608,6 +717,24 @@ def dispatch_peer(
     )
 
 
+def _check_worktree_retry(store: TrioStore, original: ConversationRecord, worktree_path: str) -> None:
+    if not _has_clean_diff(original):
+        if original.changed_paths or original.diff_stat or original.diff_excerpt or original.diff_status == "changed":
+            raise ValueError(f"Cannot retry {original.conv_id} because its saved diff contains changes.")
+        raise ValueError(f"Cannot retry {original.conv_id} without a verified clean saved diff.")
+    base = original.snapshot_sha or original.base_sha
+    if not base:
+        raise ValueError(f"Cannot verify the worktree for {original.conv_id} without its saved base.")
+    cwd = Path(worktree_path).resolve()
+    if cwd != Path(original.cwd).resolve() or git_root(cwd) != cwd:
+        raise ValueError(f"Cannot verify the recorded worktree for {original.conv_id}.")
+    for active in store.active_runs_at(worktree_path):
+        if refresh_worker_status(store, active).status in IN_PROGRESS:
+            raise RuntimeError(f"Conversation {active.conv_id} is still running in this worktree.")
+    if _worktree_changes(cwd, base):
+        raise ValueError(f"Cannot retry {original.conv_id} because its worktree has changes relative to its saved base.")
+
+
 def retry_peer(
     store: TrioStore,
     *,
@@ -616,12 +743,21 @@ def retry_peer(
     background: bool = True,
     adapter_override: Any | None = None,
 ) -> RelayOutcome:
-    """Replay the first prompt in a new session in the original working directory."""
+    """Replay the first prompt in a new session."""
     original = refresh_worker_status(store, store.get_conversation(conv_id))
-    if original.status not in {"failed", "timeout"}:
-        raise ValueError(f"Conversation {conv_id} must be failed or timed out to retry.")
-    if original.cleaned or not Path(original.cwd).is_dir():
+    empty_done = original.status == "done" and not original.last_response.strip()
+    if original.mode == "dispatch" and not original.worktree_path:
+        raise ValueError(
+            f"Cannot retry in-place dispatch {conv_id}. "
+            "Inspect the checkout for changes and submit a new dispatch for the remaining work."
+        )
+    if original.status not in {"failed", "timeout"} and not empty_done:
+        raise ValueError(f"Conversation {conv_id} must be failed, timed out, or completed without output to retry.")
+    fresh_scratch = original.mode == "ask" and original.harness == "agy" and original.clean_context
+    if original.cleaned or (not fresh_scratch and not Path(original.cwd).is_dir()):
         raise RuntimeError(f"Working directory for {conv_id} no longer exists or has been cleaned up: {original.cwd}")
+    if original.mode == "dispatch" and original.worktree_path:
+        _check_worktree_retry(store, original, original.worktree_path)
     warnings = []
     if _sandbox_for(original) == "workspace-write":
         allowed = original.allow_unsandboxed_write or allow_write_default(repo_settings(store.repo_root), original.harness)
@@ -647,10 +783,15 @@ def retry_peer(
         warnings.extend(_in_place_warnings(store, original.write_set))
     prefix = {"ask": "conv", "dispatch": "wrk", "review": "rev"}[original.mode]
     new_id = f"{prefix}_{uuid.uuid4().hex[:8]}"
+    retry_cwd = original.cwd
+    if fresh_scratch:
+        scratch = store.scratch_ctx_dir / new_id
+        scratch.mkdir()
+        retry_cwd = str(scratch.resolve())
     now = utc_now_iso()
     conv = ConversationRecord(
         conv_id=new_id, harness=original.harness, role=original.role, mode=original.mode,
-        cwd=original.cwd, worktree_path=original.worktree_path, branch_name=original.branch_name,
+        cwd=retry_cwd, worktree_path=original.worktree_path, branch_name=original.branch_name,
         clean_context=original.clean_context, base_sha=original.base_sha, effort=original.effort,
         model=original.model, timeout_sec=timeout_sec if timeout_sec is not None else original.timeout_sec,
         diff_stat=original.diff_stat if original.mode == "review" else "",
@@ -660,6 +801,7 @@ def retry_peer(
         snapshot=original.snapshot, snapshot_sha=original.snapshot_sha, snapshot_overlay_hash=original.snapshot_overlay_hash,
         snapshot_skipped_paths=original.snapshot_skipped_paths, block_paths=original.block_paths,
         write_set=original.write_set, write_mode=original.write_mode, accept_cmd=original.accept_cmd,
+        extra_read_dirs=original.extra_read_dirs,
         warnings=warnings,
     )
     if conv.timeout_sec is None:
@@ -709,7 +851,16 @@ def is_pid_alive(pid: int) -> bool:
 
 def refresh_worker_status(store: TrioStore, conv: ConversationRecord) -> ConversationRecord:
     if conv.status in IN_PROGRESS and conv.pid is not None and not is_pid_alive(conv.pid):
-        changed = store.fail_running_worker(conv.conv_id, conv.pid, "Worker process exited unexpectedly (orphaned)")
+        error = "Worker process exited unexpectedly (orphaned)"
+        if store.read_only:
+            latest = store.get_conversation(conv.conv_id)
+            if latest.status not in IN_PROGRESS or latest.pid != conv.pid or latest.run_id != conv.run_id:
+                return latest
+            return latest.model_copy(update={
+                "status": "failed", "error": error, "last_summary": error,
+                "verdict": "UNKNOWN" if latest.mode == "review" else latest.verdict,
+            })
+        changed = store.fail_running_worker(conv.conv_id, conv.pid, error)
         conv = store.get_conversation(conv.conv_id)
         if changed and conv.run_id:
             job_file = store.logs_dir / f"{_job_stem(conv, conv.run_id)}.job.json"
@@ -723,7 +874,7 @@ def refresh_worker_status(store: TrioStore, conv: ConversationRecord) -> Convers
 
 
 def wait_for_conversation(store: TrioStore, conv_id: str, wait_sec: int) -> ConversationRecord:
-    deadline = time.monotonic() + min(max(wait_sec, 0), 600)
+    deadline = time.monotonic() + min(max(wait_sec, 0), MAX_STATUS_WAIT_SEC)
     while True:
         conv = refresh_worker_status(store, store.get_conversation(conv_id))
         remaining = deadline - time.monotonic()
@@ -735,6 +886,12 @@ def wait_for_conversation(store: TrioStore, conv_id: str, wait_sec: int) -> Conv
 def read_log_tail(store: TrioStore, conv: ConversationRecord, tail_lines: int) -> str:
     if tail_lines <= 0:
         return ""
+    if conv.error_code == "empty_response" and conv.error:
+        # Include both captured streams even when a later worker log would hide them.
+        return conv.error
+    for warning in conv.warnings:
+        if warning.startswith(EMPTY_RESPONSE_UNVERIFIED):
+            return warning
 
     run_ids = [conv.run_id] if conv.run_id else [f"{conv.mode}_{conv.conv_id}"]
     if not conv.run_id and conv.turn_count > 1:

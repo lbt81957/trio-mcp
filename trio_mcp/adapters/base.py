@@ -21,8 +21,12 @@ class TurnResult(BaseModel):
     session_id: str | None = None
     response_text: str = ""
     raw_error: str | None = None
+    error_code: str | None = None
+    returncode: int | None = None
     duration_sec: float = 0.0
     stdout_log: str | None = None
     stderr_log: str | None = None
+    cli_log: str | None = None
+    denied_actions: list[str] = Field(default_factory=list)
     timed_out: bool = False
     usage: dict = Field(default_factory=dict)

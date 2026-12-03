@@ -58,7 +58,7 @@ What happens:
 
 1. `trio_ask(role="strategist")` runs `agy` read-only in an empty scratch directory. It can't see your code, so the prompt has to include any context it needs.
 2. `trio_dispatch(role="coder")` starts `codex` in a new worktree in the background and returns a `wrk_…` ID.
-3. `trio_status(conv_id=..., wait_sec=600)` waits for the job. `trio_review(target_conv_id=...)` then reviews that worktree's diff.
+3. Poll with `trio_status(conv_id=..., wait_sec=110)` until the job finishes. `trio_review(target_conv_id=...)` then reviews that worktree's diff.
 4. Check the diff and bring the worker changes back with `trio_apply(conv_id=...)`. Once you verify the applied changes, remove the worker's copy with `trio_cleanup(force=True)`.
 
 You can also have an agent install trio for you. Send it: `Read https://github.com/lbt81957/trio-mcp/blob/main/docs/ai-install.md and follow Step 0 to Step 9 to install, register and verify trio-mcp.` The same guide covers installing into a venv without `uv`.
@@ -71,14 +71,16 @@ You can also have an agent install trio for you. Send it: `Read https://github.c
 | `trio_reply` | Continue a session by `conv_id`, e.g. to ask a worker for further changes. |
 | `trio_dispatch` | Start a background worktree job. Options include `snapshot`, `write_set`, `write_mode` and `accept_cmd`. |
 | `trio_review` | Review the repo diff, a worker via `target_conv_id`, or explicit `files` with an optional `baseline_dir`. |
-| `trio_status` | Inspect a job with `wait_sec` (up to 600), `tail_lines`, `full` and `include_diff`. Shows write violations and host acceptance results. |
+| `trio_status` | Inspect a job with `wait_sec` (up to 110 seconds per call), `tail_lines`, `full` and `include_diff`. Shows write violations and host acceptance results. |
 | `trio_apply` | Three-way merge in a temporary index, then install files with rollback on failure. Preserves the caller's index. |
-| `trio_retry` | Re-run a failed or timed-out job from its saved prompt. The new ID is linked by `retry_of`. |
+| `trio_retry` | Replay the saved prompt of an eligible failed, timed-out, or empty job. The new ID is linked by `retry_of`. |
 | `trio_cleanup` | Remove a finished worker's worktree and branch. |
-| `trio_roles` | Show the active role presets after TOML overrides. |
+| `trio_roles` | Show the active role presets after TOML overrides and the harnesses' web capabilities. |
 
 Statuses are `queued`, `running`, `done`, `failed` and `timeout`. A single-job lookup also returns `resumable`, plus a `response_path` that points to the full reply saved as Markdown. If a job times out, trio keeps whatever the agent had already written. Every tool except `trio_retry` also has a CLI command (`trio ask`, `trio dispatch --bg`, `trio status`, …). The CLI adds `trio doctor`, `trio setup-mcp` and `trio diff <wrk_id>`.
 
+- An empty reply from a successful CLI turn produces `empty_response` for an ask or a worktree dispatch with a verified clean diff. An in-place dispatch (`worktree=false`) finishes as `done` with an `empty_response_unverified` entry in `warnings`, including the exit code and output tails.
+- Dispatch retries require a verified clean saved diff and a current worktree that matches its recorded base, including the Git index and non-ignored untracked files. For in-place dispatch, inspect the checkout and submit a new job for the remaining work.
 - `snapshot="working"` includes tracked edits and non-ignored untracked files within a 200 MB budget. It lists skipped files in `snapshot_skipped_paths` and starts diffs after the snapshot commit. Set `[dispatch] snapshot_max_mb` or `TRIO_SNAPSHOT_MAX_MB` to change the budget.
 - `write_set` takes preferred repo-relative globs. Use `**` for nested directories. Status lists violations and warns about overlapping in-place runs.
 - `accept_cmd` or `[acceptance] cmd` takes an argument array such as `["python", "-m", "pytest"]` or a shell-quoted string. Trio resolves the executable outside the worker directory and runs it directly with a cleaned environment. Status records the exit code and last 50 lines when acceptance finishes.
@@ -101,11 +103,17 @@ trio does not hard-code any model IDs. Each CLI uses the model it is already con
 ## Safety model
 
 - Windows permits direct Claude and Antigravity writes by default and shows a sandbox warning. Set `allow_unsandboxed_write=False` or `[harnesses.<name>] allow_unsandboxed_write = false` to opt out. Direct dispatch uses the harness's normal hooks and settings.
+- Direct Claude dispatch auto-approves Bash and accepts edits in the working directory. Supply `extra_read_dirs` (CLI `--extra-read-dir`, repeatable) to grant file-tool reads from absolute local directories. Claude's editing tools deny edits there. Bash still runs with the worker's OS permissions.
 - `write_mode="blocks"` runs read-only, suppresses workspace hooks and plugins, and applies returned UTF-8 files. Git-ignored block outputs are included with a warning. Concurrent caller edits stop the batch.
 - Dispatch warns about write-set violations. Patch delivery requires `allow_outside=True` for outside-set files, always blocks reserved `.git` and `.trio` paths and unsafe links, and rolls back on failure.
 - Host acceptance launches an executable directly. On timeout, Windows stops the Job Object tree and POSIX stops the original process group. A POSIX child that starts a new session can survive.
 - Dispatch uses its own worktree by default. Trio stores state and per-worker temporary files under `.trio/`. Use `force=True` to clean up a worktree after you have preserved its edits.
+- Clean-context agy asks can create temporary files inside their conversation's scratch directory. Failed agy turns report denied actions when available and reference the CLI log under `.trio/logs/`.
 
 ---
 
 [AI install guide](docs/ai-install.md) · [简体中文](README.zh-CN.md) · [MIT License](LICENSE)
+
+## Development
+
+From the repository root, run `python -m pytest -q`. For a read-only checkout, set `TRIO_TEST_TMPDIR` to a directory writable by the sandbox. Pytest uses it for default capture, test repositories, and subprocess temporary files.

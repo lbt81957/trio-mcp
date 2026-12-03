@@ -113,6 +113,7 @@ class AgyAdapter:
         extra_env: dict[str, str] | None = None,
         safe_workspace: Path | None = None,
         restricted_tools: bool = False,
+        allow_scratch_writes: bool = False,
     ) -> TurnResult:
         """Run or resume an Antigravity CLI turn without entering plan artifact mode."""
         bin_path = _find_agy_binary()
@@ -123,7 +124,9 @@ class AgyAdapter:
                 raw_error="agy binary not found",
             )
 
-        args = ["--output-format", "stream-json"]
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        cli_log = logs_dir.resolve() / f"{run_id}.agy.log"
+        args = ["--output-format", "stream-json", "--log-file", str(cli_log)]
         read_only = sandbox == "read-only"
         restricted = read_only and restricted_tools
         if read_only:
@@ -142,6 +145,18 @@ class AgyAdapter:
                     safe_workspace = resources.enter_context(temporary_workspace("trio-agy-"))
                 launch_cwd = _prepare_read_only_workspace(safe_workspace)
                 prompt = f"Read files using absolute paths under {cwd.resolve()}.\n\n{prompt}"
+            elif read_only:
+                prompt += (
+                    "\n\nFor web research, prefer search_web and read_url_content. "
+                    "If a source is inaccessible, report it in your response and continue with available sources."
+                )
+                if allow_scratch_writes:
+                    settings = {"permissions": {"allow": [f"write_file({launch_cwd.as_posix()})"]}}
+                    args.extend(["--settings", json.dumps(settings)])
+                    prompt += (
+                        "\nKeep any temporary research files and download scripts under the current "
+                        f"scratch directory ({launch_cwd.as_posix()})."
+                    )
             effective_prompt = prompt
             spill_path = None
             if len(prompt) > 6000 and cwd.is_dir():
@@ -183,6 +198,13 @@ class AgyAdapter:
             )
 
         payload, parsed_sid, messages = _parse_agy_output(res.stdout)
+        denied = [
+            action["action"] for action in (payload.get("denied_actions") or [])
+            if isinstance(action, dict) and isinstance(action.get("action"), str)
+        ]
+        diagnostics = f"\nagy CLI log: {cli_log}"
+        if denied:
+            diagnostics = f"\nagy denied_actions: {', '.join(dict.fromkeys(denied))}{diagnostics}"
 
         if res.returncode != 0:
             return TurnResult(
@@ -190,14 +212,17 @@ class AgyAdapter:
                 ok=False,
                 model=model,
                 session_id=parsed_sid or session_id,
-                response_text="\n\n".join(messages).strip() or str(payload.get("response", "")).strip(),
+                response_text="\n\n".join(messages).strip() or str(payload.get("response") or "").strip(),
+                returncode=res.returncode,
                 raw_error=(
                     f"agy timed out after {timeout_sec}s" if res.timed_out
                     else f"agy exited {res.returncode}: {(res.stderr or res.stdout)[:500]}"
-                ),
+                ) + diagnostics,
                 duration_sec=res.duration_sec,
                 stdout_log=str(res.stdout_log) if res.stdout_log else None,
                 stderr_log=str(res.stderr_log) if res.stderr_log else None,
+                cli_log=str(cli_log),
+                denied_actions=denied,
                 timed_out=res.timed_out,
             )
 
@@ -208,17 +233,21 @@ class AgyAdapter:
                 model=model,
                 session_id=parsed_sid or session_id,
                 response_text="\n\n".join(messages).strip(),
-                raw_error="Failed to parse agy JSON output: expected a response object",
+                raw_error=f"Failed to parse agy JSON output: expected a response object{diagnostics}",
+                returncode=res.returncode,
                 duration_sec=res.duration_sec,
                 stdout_log=str(res.stdout_log) if res.stdout_log else None,
                 stderr_log=str(res.stderr_log) if res.stderr_log else None,
+                cli_log=str(cli_log),
             )
 
-        final_response = str(payload.get("response", "")).strip()
+        final_response = str(payload.get("response") or "").strip()
         status = str(payload.get("status", ""))
         usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
         ok = status.upper() == "SUCCESS" or (not status and bool(final_response))
-        response_text = messages[-1].strip() if ok and final_response and messages else final_response
+        response_text = final_response
+        if ok and final_response and messages:
+            response_text = messages[-1].strip() or final_response
 
         return TurnResult(
             adapter_name=self.name,
@@ -226,9 +255,12 @@ class AgyAdapter:
             model=model,
             session_id=parsed_sid or session_id,
             response_text=response_text,
-            raw_error=None if ok else (payload.get("error") or f"agy status={status}"),
+            raw_error=None if ok else f"{payload.get('error') or f'agy status={status}'}{diagnostics}",
+            returncode=res.returncode,
             duration_sec=res.duration_sec,
             stdout_log=str(res.stdout_log) if res.stdout_log else None,
             stderr_log=str(res.stderr_log) if res.stderr_log else None,
+            cli_log=str(cli_log),
+            denied_actions=denied,
             usage=usage,
         )

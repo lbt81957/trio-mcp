@@ -31,3 +31,4 @@ include = ["trio_mcp*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+addopts = "-p tests.trio_test_tmp"

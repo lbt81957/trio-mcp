@@ -3,10 +3,25 @@
 from __future__ import annotations
 
 import json
+import tempfile
+from contextlib import ExitStack
+from glob import escape
 from pathlib import Path
 
 from trio_mcp.adapters.base import AdapterHealth, TurnResult
 from trio_mcp.adapters.process import resolve_cli_command, run_cli_subprocess
+
+
+WEB_TOOLS = ("WebFetch", "WebSearch")
+
+
+def _path_permission_patterns(directory: str) -> tuple[str, str]:
+    path = Path(directory)
+    posix = path.as_posix()
+    if path.drive:
+        posix = f"/{path.drive[0].lower()}{posix[len(path.drive):]}"
+    pattern = "/" + escape(posix.rstrip("/"))
+    return pattern, f"{pattern}/**"
 
 
 def _parse_claude_output(stdout: str) -> tuple[dict, str | None, list[str]]:
@@ -82,20 +97,33 @@ class ClaudeAdapter:
         timeout_sec: int = 300,
         extra_env: dict[str, str] | None = None,
         restricted_tools: bool = False,
+        extra_read_dirs: list[str] | None = None,
     ) -> TurnResult:
         """Run or resume a persistent Claude Code session."""
         args = ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
+        settings = None
         if sandbox == "read-only":
-            args.extend([
-                "--permission-mode", "dontAsk", "--tools", "Read,Grep,Glob", "--allowedTools", "Read,Grep,Glob",
-            ])
+            tools = ["Read", "Grep", "Glob"]
+            allowed_tools = tools.copy()
+            if not restricted_tools:
+                tools.extend(WEB_TOOLS)
+                allowed_tools.extend((*WEB_TOOLS, "mcp__trio__trio_status"))
+            args.extend(["--permission-mode", "dontAsk", "--tools", ",".join(tools)])
+            args.extend(["--allowedTools", ",".join(allowed_tools)])
             if restricted_tools:
+                settings = {"disableAllHooks": True}
                 args.extend([
-                    "--safe-mode", "--setting-sources", "user", "--settings", json.dumps({"disableAllHooks": True}),
+                    "--safe-mode", "--setting-sources", "user",
                     "--strict-mcp-config", "--disallowedTools", "mcp__*",
                 ])
         else:
-            args.extend(["--permission-mode", "acceptEdits"])
+            args.extend(["--permission-mode", "acceptEdits", "--allowedTools", "Bash"])
+            if extra_read_dirs:
+                patterns = [pattern for directory in extra_read_dirs for pattern in _path_permission_patterns(directory)]
+                settings = {"permissions": {
+                    "allow": [f"Read({pattern})" for pattern in patterns],
+                    "deny": [f"Edit({pattern})" for pattern in patterns],
+                }}
         if effort:
             args.extend(["--effort", effort])
         if model:
@@ -103,26 +131,36 @@ class ClaudeAdapter:
         if session_id:
             args.extend(["--resume", session_id])
 
-        argv, _ = resolve_cli_command("claude", args)
-        if not argv:
-            return TurnResult(
-                adapter_name=self.name,
-                ok=False,
-                raw_error="claude binary not found",
+        with ExitStack() as resources:
+            if settings is not None:
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", prefix="trio-settings-", suffix=".json", delete=False,
+                    dir=(extra_env or {}).get("TMP"),
+                ) as settings_file:
+                    settings_path = Path(settings_file.name)
+                    resources.callback(settings_path.unlink, missing_ok=True)
+                    json.dump(settings, settings_file)
+                args.extend(["--settings", str(settings_path)])
+            argv, _ = resolve_cli_command("claude", args)
+            if not argv:
+                return TurnResult(
+                    adapter_name=self.name,
+                    ok=False,
+                    raw_error="claude binary not found",
+                )
+
+            res = run_cli_subprocess(
+                argv=argv,
+                cwd=cwd,
+                stdin_text=prompt,
+                timeout_sec=timeout_sec,
+                logs_dir=logs_dir,
+                run_id=run_id,
+                extra_env=extra_env,
             )
 
-        res = run_cli_subprocess(
-            argv=argv,
-            cwd=cwd,
-            stdin_text=prompt,
-            timeout_sec=timeout_sec,
-            logs_dir=logs_dir,
-            run_id=run_id,
-            extra_env=extra_env,
-        )
-
         outer, parsed_sid, messages = _parse_claude_output(res.stdout)
-        result_text = str(outer.get("result", "")).strip()
+        result_text = str(outer.get("result") or "").strip()
         if res.returncode != 0:
             return TurnResult(
                 adapter_name=self.name,
@@ -130,6 +168,7 @@ class ClaudeAdapter:
                 model=model,
                 session_id=parsed_sid or session_id,
                 response_text=result_text or "\n\n".join(messages).strip(),
+                returncode=res.returncode,
                 raw_error=(
                     f"claude timed out after {timeout_sec}s" if res.timed_out
                     else f"claude exited {res.returncode}: {(res.stderr or res.stdout)[:500]}"
@@ -148,6 +187,7 @@ class ClaudeAdapter:
                 session_id=parsed_sid or session_id,
                 response_text="\n\n".join(messages).strip(),
                 raw_error="Failed to parse claude JSON output: no result event",
+                returncode=res.returncode,
                 duration_sec=res.duration_sec,
                 stdout_log=str(res.stdout_log) if res.stdout_log else None,
                 stderr_log=str(res.stderr_log) if res.stderr_log else None,
@@ -163,6 +203,7 @@ class ClaudeAdapter:
             session_id=parsed_sid or session_id,
             response_text=result_text,
             raw_error=(result_text[:500] if is_error else None),
+            returncode=res.returncode,
             duration_sec=res.duration_sec,
             stdout_log=str(res.stdout_log) if res.stdout_log else None,
             stderr_log=str(res.stderr_log) if res.stderr_log else None,

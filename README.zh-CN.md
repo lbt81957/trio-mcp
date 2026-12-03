@@ -58,7 +58,7 @@ trio setup-mcp --target all --apply    # 也可以指定 --target claude | codex
 
 1. `trio_ask(role="strategist")` 在空目录里以只读方式运行 `agy`。它看不到源码，所以需要的背景都要写进 prompt。
 2. `trio_dispatch(role="coder")` 新建 worktree，在后台运行 `codex`，并返回 `wrk_…` ID。
-3. 用 `trio_status(conv_id=..., wait_sec=600)` 等任务结束，再用 `trio_review(target_conv_id=...)` 审查这个 worktree 的 diff。
+3. 用 `trio_status(conv_id=..., wait_sec=110)` 轮询到任务结束，再用 `trio_review(target_conv_id=...)` 审查这个 worktree 的 diff。
 4. 核对 diff 后，用 `trio_apply(conv_id=...)` 把 worker 的改动带回当前工作区。确认改动已保留后，用 `trio_cleanup(force=True)` 清理 worker 的副本。
 
 也可以交给 AI 来装，把这句话发给它：`请阅读 https://github.com/lbt81957/trio-mcp/blob/main/docs/ai-install.md，按 Step 0 到 Step 9 安装、注册并自检 trio-mcp。` 不用 `uv` 时如何用 venv 安装，同一份指南里也有。
@@ -71,14 +71,16 @@ trio setup-mcp --target all --apply    # 也可以指定 --target claude | codex
 | `trio_reply` | 按 `conv_id` 接着聊，也可以让 worker 继续修改。 |
 | `trio_dispatch` | 默认在独立 worktree 后台运行，支持 `snapshot`、`write_set`、`write_mode` 和 `accept_cmd`。 |
 | `trio_review` | 审查仓库 diff、`target_conv_id` 对应的 worktree，或用 `files` 和可选的 `baseline_dir` 指定范围。 |
-| `trio_status` | 查看任务与越界路径、宿主机验收结果，支持 `wait_sec`（最长 600）、`tail_lines`、`full` 和 `include_diff`。 |
+| `trio_status` | 查看任务与越界路径、宿主机验收结果，支持 `wait_sec`（单次最长 110 秒）、`tail_lines`、`full` 和 `include_diff`。 |
 | `trio_apply` | 在临时索引中做三方合并，再逐个安装文件。失败时回滚，保留调用方原有的索引。 |
-| `trio_retry` | 用保存的原始 prompt 重跑失败或超时的任务，新 ID 通过 `retry_of` 关联原任务。 |
+| `trio_retry` | 用保存的原始 prompt 重跑符合条件的失败、超时或无产出任务。新 ID 通过 `retry_of` 关联原任务。 |
 | `trio_cleanup` | 清理已完成 worker 的 worktree 和分支。 |
-| `trio_roles` | 查看合并 TOML 覆盖后实际生效的角色配置。 |
+| `trio_roles` | 查看合并 TOML 覆盖后生效的角色配置，以及各 harness 的联网能力。 |
 
 任务状态有 `queued`、`running`、`done`、`failed`、`timeout` 五种。查看单个任务时，还会返回 `resumable`（能否续聊）和 `response_path`（完整回复保存成的 Markdown 文件）。任务超时后，agent 已经输出的内容仍会保留。除 `trio_retry` 外，每个工具都有对应的 CLI 命令（`trio ask`、`trio dispatch --bg`、`trio status` 等）。CLI 另外提供 `trio doctor`、`trio setup-mcp` 和 `trio diff <wrk_id>`。
 
+- CLI 成功结束但正文为空时，ask 和已确认 diff 为空的 worktree 派发会报 `empty_response`。原地派发（`worktree=false`）记为 `done`，并在 `warnings` 中记录 `empty_response_unverified`、退出码和输出尾部。
+- 派发重试要求保存的 diff 已确认无改动，且当前 worktree 相对保存的基线仍然干净。核查包含 Git 索引和未被忽略的未跟踪文件。原地派发需手动检查工作区，再为剩余工作发起新任务。
 - `snapshot="working"` 带入已跟踪的改动和未被忽略的新文件。未跟踪文件默认预算为 200 MB，跳过的文件列在 `snapshot_skipped_paths`，diff 从快照提交开始算。用 `[dispatch] snapshot_max_mb` 或 `TRIO_SNAPSHOT_MAX_MB` 修改预算。
 - `write_set` 用相对于仓库的 glob 指定建议写入范围，`**` 匹配多层目录。状态会列出越界路径，原地任务会提示范围重叠。
 - `accept_cmd` 或 `[acceptance] cmd` 接收参数数组（如 `["python", "-m", "pytest"]`）或按 shell 引号规则解析的字符串。trio 会在 worker 目录之外查找可执行文件，使用清理后的环境直接运行。验收结束后，状态会记录退出码及最后 50 行输出。
@@ -101,11 +103,17 @@ trio 不在代码里写死模型 ID，各 CLI 使用你本地已经配置好的�
 ## 安全模型
 
 - Windows 默认允许 Claude 和 Antigravity 直接写入，并提示缺少系统写沙箱。可设 `allow_unsandboxed_write=False` 或 `[harnesses.<name>] allow_unsandboxed_write = false` 关闭。直接派发保留 harness 的 hooks 和设置。
+- Claude 直接派发预批准 Bash，并自动接受工作目录内的编辑。用 `extra_read_dirs`（CLI 可重复传 `--extra-read-dir`）为文件工具授权指定的本地绝对目录，编辑工具会拒绝修改这些目录。Bash 仍使用 worker 的操作系统权限。
 - `write_mode="blocks"` 以只读方式运行，禁用工作区的 hooks 和插件，再写入返回的 UTF-8 文件。被 Git 忽略的文件块也会纳入结果并提示，发现调用方并发编辑时会停止整批写入。
 - 派发任务越界时会提示。应用越界补丁需传 `allow_outside=True`，保留的 `.git`、`.trio` 路径和不安全链接仍会被拦截，应用失败时会回滚。
 - 宿主机直接执行验收命令。超时后，Windows 终止 Job Object 中的进程树，POSIX 终止原进程组。另起会话的 POSIX 子进程可能仍在运行。
 - 派发默认使用独立 worktree。trio 将状态和每个 worker 的临时文件存放在 `.trio/`。确认改动已保存后，可用 `force=True` 清理 worktree。
+- agy 的 clean-context ask 可以在该会话的 scratch 目录内创建临时文件。失败时会报告可用的拒绝动作，并给出 `.trio/logs/` 下的 CLI 日志路径。
 
 ---
 
 [AI 安装指南](docs/ai-install.md) · [English](README.md) · [MIT License](LICENSE)
+
+## 开发
+
+在仓库根目录运行 `python -m pytest -q`。如果检出目录只读，将 `TRIO_TEST_TMPDIR` 设为沙箱允许写入的目录。pytest 的默认输出捕获、测试仓库和子进程临时文件都会使用该目录。

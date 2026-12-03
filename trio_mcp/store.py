@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -28,7 +28,7 @@ class AcceptanceResult(BaseModel):
 
 _DISPATCH_FIELDS = {
     "snapshot", "snapshot_sha", "snapshot_overlay_hash", "snapshot_skipped_paths", "write_set", "write_mode",
-    "changed_paths", "block_paths", "write_set_violations", "warnings", "acceptance",
+    "changed_paths", "block_paths", "write_set_violations", "warnings", "acceptance", "extra_read_dirs", "diff_status",
 }
 
 
@@ -61,6 +61,7 @@ class ConversationRecord(BaseModel):
     snapshot_skipped_paths: list[str] = Field(default_factory=list)
     write_set: list[str] | None = None
     write_mode: Literal["direct", "blocks"] = "direct"
+    extra_read_dirs: list[str] = Field(default_factory=list)
     changed_paths: list[str] = Field(default_factory=list)
     block_paths: list[str] = Field(default_factory=list)
     write_set_violations: list[str] = Field(default_factory=list)
@@ -71,7 +72,9 @@ class ConversationRecord(BaseModel):
     last_response: str = ""
     diff_stat: str = ""
     diff_excerpt: str = ""
+    diff_status: Literal["unknown", "clean", "changed"] = "unknown"
     error: str | None = None
+    error_code: str | None = None
     verdict: str | None = None
     revise_count: int = 0
     escalation_advisory: str | None = None
@@ -90,7 +93,7 @@ class ConversationRecord(BaseModel):
 class TrioStore:
     """SQLite persistence under <repo>/.trio/state.db."""
 
-    def __init__(self, repo_root: Path):
+    def __init__(self, repo_root: Path, *, read_only: bool = False):
         self.repo_root = Path(repo_root).resolve()
         self.trio_dir = self.repo_root / ".trio"
         self.db_path = self.trio_dir / "state.db"
@@ -99,16 +102,66 @@ class TrioStore:
         self.scratch_ctx_dir = self.trio_dir / "scratch_ctx"
         self.responses_dir = self.trio_dir / "responses"
         self.tmp_dir = self.trio_dir / "tmp"
+        self.read_only = read_only
         self._initialized = False
 
     def _connect(self) -> sqlite3.Connection:
+        if self.read_only:
+            raise RuntimeError("Cannot modify the state through a read-only store.")
         self.trio_dir.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
         return conn
 
+    @contextmanager
+    def _read_connection(self):
+        if not self.read_only:
+            self._ensure_initialized()
+            with closing(self._connect()) as conn:
+                yield conn
+            return
+
+        if not self.db_path.is_file():
+            yield None
+            return
+
+        uri = self.db_path.as_uri() + "?mode=ro"
+        try:
+            with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+                # Set this before the first access so SQLite never creates a shared WAL index.
+                conn.execute("PRAGMA locking_mode=EXCLUSIVE")
+                try:
+                    table = self._readable_state_table(conn)
+                except sqlite3.OperationalError as exc:
+                    if (exc.sqlite_errorcode & 0xFF) not in {sqlite3.SQLITE_IOERR, sqlite3.SQLITE_READONLY}:
+                        raise
+                else:
+                    yield conn if table else None
+                    return
+
+            # A checkpointed legacy WAL can be read without creating sidecars.
+            for suffix in ("-wal", "-journal"):
+                sidecar = self.db_path.with_name(self.db_path.name + suffix)
+                try:
+                    pending = sidecar.stat().st_size > 0
+                except FileNotFoundError:
+                    continue
+                if pending:
+                    raise RuntimeError("SQLite state still needs recovery or checkpointing. Retry after the writer closes.")
+            with closing(sqlite3.connect(uri + "&immutable=1", uri=True, timeout=5.0)) as conn:
+                yield conn if self._readable_state_table(conn) else None
+        except sqlite3.Error as exc:
+            raise RuntimeError(f"Could not read trio state: {exc}") from exc
+
+    @staticmethod
+    def _readable_state_table(conn: sqlite3.Connection) -> bool:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA temp_store=MEMORY")
+        return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversations'").fetchone() is not None
+
     def init_workspace(self) -> None:
+        if self.read_only:
+            raise RuntimeError("Cannot initialize a read-only store.")
         self.trio_dir.mkdir(parents=True, exist_ok=True)
         try:
             with (self.trio_dir / ".gitignore").open("xb") as ignore_file:
@@ -119,6 +172,8 @@ class TrioStore:
         self.worktrees_dir.mkdir(parents=True, exist_ok=True)
         self.scratch_ctx_dir.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as conn, conn:
+            # Rollback journaling allows status readers to take a snapshot without WAL sidecars.
+            conn.execute("PRAGMA journal_mode=DELETE")
             conn.executescript(
                 """
                 BEGIN IMMEDIATE;
@@ -168,6 +223,7 @@ class TrioStore:
                 ("cleaned", "INTEGER NOT NULL DEFAULT 0"),
                 ("allow_unsandboxed_write", "INTEGER NOT NULL DEFAULT 0"),
                 ("dispatch_details", "TEXT"),
+                ("error_code", "TEXT"),
             ):
                 if name not in columns:
                     conn.execute(f"ALTER TABLE conversations ADD COLUMN {name} {kind}")
@@ -193,8 +249,8 @@ class TrioStore:
                     clean_context, turn_count,
                     status, pid, run_id, last_summary, last_response, diff_stat,
                     diff_excerpt, error, verdict, revise_count, escalation_advisory, created_at, updated_at,
-                    original_prompt, review_key, retry_of, cleaned, allow_unsandboxed_write, dispatch_details
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    original_prompt, review_key, retry_of, cleaned, allow_unsandboxed_write, dispatch_details, error_code
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(conv_id) DO UPDATE SET
                     harness=excluded.harness,
                     role=excluded.role,
@@ -218,6 +274,7 @@ class TrioStore:
                     diff_stat=excluded.diff_stat,
                     diff_excerpt=excluded.diff_excerpt,
                     error=excluded.error,
+                    error_code=excluded.error_code,
                     verdict=excluded.verdict,
                     revise_count=excluded.revise_count,
                     escalation_advisory=excluded.escalation_advisory,
@@ -266,6 +323,7 @@ class TrioStore:
                     conv.allow_unsandboxed_write,
                     json.dumps({**conv.model_dump(include=_DISPATCH_FIELDS), "accept_cmd": conv.accept_cmd})
                     if conv.mode == "dispatch" else None,
+                    conv.error_code,
                     start_reply,
                 ),
             )
@@ -274,6 +332,7 @@ class TrioStore:
 
     @staticmethod
     def _row_to_record(row: sqlite3.Row) -> ConversationRecord:
+        row = dict(row)
         status = {"active": "done", "cleaned": "done"}.get(row["status"], row["status"])
         if status == "failed" and "[trio-mcp] Process timed out after " in (row["error"] or ""):
             status = "timeout"
@@ -286,47 +345,45 @@ class TrioStore:
             cwd=row["cwd"],
             worktree_path=row["worktree_path"],
             branch_name=row["branch_name"],
-            effort=row["effort"],
-            model=row["model"],
-            timeout_sec=row["timeout_sec"],
-            base_sha=row["base_sha"],
+            effort=row.get("effort"),
+            model=row.get("model"),
+            timeout_sec=row.get("timeout_sec"),
+            base_sha=row.get("base_sha"),
             clean_context=bool(row["clean_context"]),
             turn_count=row["turn_count"],
             status=status,
-            cleaned=bool(row["cleaned"]) or row["status"] == "cleaned",
+            cleaned=bool(row.get("cleaned")) or row["status"] == "cleaned",
             pid=row["pid"],
-            run_id=row["run_id"],
-            original_prompt=row["original_prompt"],
-            review_key=row["review_key"],
-            retry_of=row["retry_of"],
-            allow_unsandboxed_write=bool(row["allow_unsandboxed_write"]),
+            run_id=row.get("run_id"),
+            original_prompt=row.get("original_prompt"),
+            review_key=row.get("review_key"),
+            retry_of=row.get("retry_of"),
+            allow_unsandboxed_write=bool(row.get("allow_unsandboxed_write")),
             last_summary=row["last_summary"],
             last_response=row["last_response"],
             diff_stat=row["diff_stat"],
             diff_excerpt=row["diff_excerpt"],
             error=row["error"],
-            verdict=row["verdict"],
-            revise_count=row["revise_count"],
-            escalation_advisory=row["escalation_advisory"],
+            error_code=row.get("error_code"),
+            verdict=row.get("verdict"),
+            revise_count=row.get("revise_count", 0),
+            escalation_advisory=row.get("escalation_advisory"),
             created_at=row["created_at"],
             updated_at=row["updated_at"],
-            **json.loads(row["dispatch_details"] or "{}"),
+            **json.loads(row.get("dispatch_details") or "{}"),
         )
 
     def get_conversation(self, conv_id: str) -> ConversationRecord:
-        self._ensure_initialized()
-        with closing(self._connect()) as conn:
-            row = conn.execute(
-                "SELECT * FROM conversations WHERE conv_id = ?",
-                (conv_id,),
-            ).fetchone()
+        with self._read_connection() as conn:
+            row = conn.execute("SELECT * FROM conversations WHERE conv_id = ?", (conv_id,)).fetchone() if conn else None
         if not row:
             raise KeyError(f"Unknown conversation ID: {conv_id}")
         return self._row_to_record(row)
 
     def list_conversations(self, limit: int = 20) -> list[ConversationRecord]:
-        self._ensure_initialized()
-        with closing(self._connect()) as conn:
+        with self._read_connection() as conn:
+            if conn is None:
+                return []
             rows = conn.execute(
                 "SELECT * FROM conversations ORDER BY updated_at DESC LIMIT ?",
                 (limit,),
@@ -363,15 +420,12 @@ class TrioStore:
     def response_path(self, conv_id: str) -> Path:
         return self.responses_dir / f"{conv_id}.md"
 
-    def write_response(self, conv: ConversationRecord, *, backfill: bool = False) -> None:
+    def write_response(self, conv: ConversationRecord) -> None:
+        if self.read_only:
+            raise RuntimeError("Cannot write a response through a read-only store.")
         path = self.response_path(conv.conv_id)
         path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            with path.open("xb" if backfill else "wb") as response_file:
-                response_file.write(conv.last_response.encode("utf-8"))
-        except FileExistsError:
-            if not backfill:
-                raise
+        path.write_text(conv.last_response, encoding="utf-8", newline="")
 
     def record_review_outcome(self, review_key: str, verdict: str) -> int:
         """Increment revise_count on REVISE, reset on PASS, and return current revise_count."""
