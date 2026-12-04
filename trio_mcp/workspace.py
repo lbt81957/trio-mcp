@@ -18,6 +18,8 @@ from fnmatch import fnmatchcase
 from io import BytesIO
 from pathlib import Path, PureWindowsPath
 
+from trio_mcp._subprocess import CREATE_NO_WINDOW
+
 
 logger = logging.getLogger(__name__)
 HUNK_HEADER = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
@@ -37,7 +39,7 @@ def git_run(
     try:
         result = subprocess.run(
             ["git", "--no-optional-locks", "-C", str(cwd), *args], input=data, env=git_environment(index_file),
-            capture_output=True, check=False,
+            capture_output=True, check=False, creationflags=CREATE_NO_WINDOW,
         )
     except FileNotFoundError as exc:
         raise RuntimeError("Git executable not found. Install Git and add it to PATH.") from exc

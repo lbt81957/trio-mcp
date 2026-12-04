@@ -16,6 +16,7 @@ from rich.markup import escape
 from rich.table import Table
 
 from trio_mcp import __version__
+from trio_mcp._subprocess import CREATE_NO_WINDOW
 from trio_mcp.adapters import AgyAdapter, ClaudeAdapter, CodexAdapter
 from trio_mcp.adapters.process import resolve_cli_command
 from trio_mcp.config import load_roles
@@ -90,7 +91,10 @@ def doctor(json_out: bool = typer.Option(False, "--json", help="Print JSON outpu
     git_path = shutil.which("git")
     git_ver = ""
     if git_path:
-        p = subprocess.run([git_path, "--version"], env=git_environment(), capture_output=True, text=True, check=False)
+        p = subprocess.run(
+            [git_path, "--version"], env=git_environment(), capture_output=True, text=True, check=False,
+            creationflags=CREATE_NO_WINDOW,
+        )
         git_ver = p.stdout.strip()
 
     tools = {"git": {"status": "OK" if git_path else "MISSING", "version": git_ver, "detail": git_path or ""}}
@@ -428,12 +432,15 @@ def setup_mcp(
         # Remove old entry first if re-registering idempotently
         rm_argv, _ = resolve_cli_command("claude", ["mcp", "remove", "-s", "user", name])
         if rm_argv:
-            subprocess.run(rm_argv, capture_output=True, text=True, check=False)
+            subprocess.run(rm_argv, capture_output=True, text=True, check=False, creationflags=CREATE_NO_WINDOW)
         add_argv, _ = resolve_cli_command("claude", ["mcp", "add", "-s", "user", name, "--", exe, *args])
         if not add_argv:
             console.print("[red]FAILED[/red] claude binary not found in PATH")
         else:
-            p = subprocess.run(add_argv, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+            p = subprocess.run(
+                add_argv, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+                creationflags=CREATE_NO_WINDOW,
+            )
             if p.returncode == 0:
                 console.print(f"[green]OK[/green] Claude Code registered '{name}' (scope=user)")
             else:
@@ -442,12 +449,15 @@ def setup_mcp(
     if "codex" in targets:
         rm_argv, _ = resolve_cli_command("codex", ["mcp", "remove", name])
         if rm_argv:
-            subprocess.run(rm_argv, capture_output=True, text=True, check=False)
+            subprocess.run(rm_argv, capture_output=True, text=True, check=False, creationflags=CREATE_NO_WINDOW)
         add_argv, _ = resolve_cli_command("codex", ["mcp", "add", name, "--", exe, *args])
         if not add_argv:
             console.print("[red]FAILED[/red] codex binary not found in PATH")
         else:
-            p = subprocess.run(add_argv, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+            p = subprocess.run(
+                add_argv, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+                creationflags=CREATE_NO_WINDOW,
+            )
             if p.returncode == 0:
                 console.print(f"[green]OK[/green] Codex registered '{name}'")
             else:

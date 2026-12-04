@@ -397,7 +397,7 @@ def detached_worker(monkeypatch):
     def launch(argv, **kwargs):
         assert argv[:4] == [sys.executable, "-P", "-m", "trio_mcp.worker"]
         if os.name == "nt":
-            assert kwargs["creationflags"] == subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+            assert kwargs["creationflags"] == subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
         else:
             assert kwargs["start_new_session"]
         conv_id = argv[-2]
@@ -803,6 +803,19 @@ def test_dispatch_rejects_unusable_extra_read_dirs(store, tmp_path, case):
     )
     assert out["error_code"] == "invalid_argument"
     assert store.list_conversations() == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows subprocess creation flag")
+def test_cli_and_git_subprocesses_use_create_no_window(tmp_path):
+    with patch.object(subprocess, "Popen") as popen:
+        popen.return_value.wait.return_value = 0
+        run_cli_subprocess(argv=[sys.executable, "-c", "pass"], cwd=tmp_path)
+    assert popen.call_args.kwargs["creationflags"] == subprocess.CREATE_NO_WINDOW
+
+    completed = subprocess.CompletedProcess(["git", "--version"], 0, b"git\n", b"")
+    with patch.object(subprocess, "run", return_value=completed) as run:
+        workspace.git_run(tmp_path, "--version")
+    assert run.call_args.kwargs["creationflags"] == subprocess.CREATE_NO_WINDOW
 
 
 def test_process_timeout_and_missing_cwd(tmp_path):

@@ -14,6 +14,7 @@ from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
 
+from trio_mcp._subprocess import CREATE_NO_WINDOW
 from trio_mcp.adapters.process import build_clean_env
 from trio_mcp.store import AcceptanceResult
 
@@ -68,7 +69,8 @@ def _host_command(args: list[str], cwd: Path) -> tuple[list[str], dict[str, str]
 _WINDOWS_BOOTSTRAP = (
     "import subprocess, sys\n"
     "if sys.stdin.buffer.read(1) != b'1': sys.exit(125)\n"
-    "sys.exit(subprocess.call(sys.argv[2:], cwd=sys.argv[1], stdin=subprocess.DEVNULL))"
+    "sys.exit(subprocess.call(sys.argv[2:], cwd=sys.argv[1], stdin=subprocess.DEVNULL,\n"
+    "                         creationflags=subprocess.CREATE_NO_WINDOW))"
 )
 
 
@@ -131,6 +133,7 @@ def _run_windows(argv: list[str], cwd: Path, env: dict[str, str], output, timeou
         with subprocess.Popen(
             [str(interpreter), "-I", "-S", "-c", _WINDOWS_BOOTSTRAP, str(cwd), *argv],
             cwd=interpreter.parent, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT, env=env,
+            creationflags=CREATE_NO_WINDOW,
         ) as proc:
             if not kernel.AssignProcessToJobObject(job, int(proc._handle)):
                 proc.stdin.close()

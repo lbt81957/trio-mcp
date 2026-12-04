@@ -12,6 +12,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from trio_mcp._subprocess import CREATE_NO_WINDOW
+
 STRIPPED_ENV_KEYS = {
     "CLAUDECODE",
     "CLAUDE_CODE_ENTRYPOINT",
@@ -193,6 +195,7 @@ def run_cli_subprocess(
                     stdout=stdout_file,
                     stderr=stderr_file,
                     env=env,
+                    creationflags=CREATE_NO_WINDOW,
                     start_new_session=os.name != "nt",
                 )
             except OSError as exc:
