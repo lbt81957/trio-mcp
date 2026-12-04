@@ -8,7 +8,7 @@ from contextlib import ExitStack
 from glob import escape
 from pathlib import Path
 
-from trio_mcp.adapters.base import AdapterHealth, TurnResult
+from trio_mcp.adapters.base import HOST_LIMIT, AdapterHealth, TurnResult, host_limit_error
 from trio_mcp.adapters.process import resolve_cli_command, run_cli_subprocess
 
 
@@ -161,7 +161,12 @@ class ClaudeAdapter:
 
         outer, parsed_sid, messages = _parse_claude_output(res.stdout)
         result_text = str(outer.get("result") or "").strip()
-        if res.returncode != 0:
+        limit = None if res.timed_out else host_limit_error(
+            self.name, result_text,
+            stderr=res.stderr, returncode=res.returncode, diagnostic=str(outer.get("errors") or ""),
+            response_fallback=messages[-1] if messages else res.stdout,
+        )
+        if res.returncode != 0 or limit:
             return TurnResult(
                 adapter_name=self.name,
                 ok=False,
@@ -169,7 +174,8 @@ class ClaudeAdapter:
                 session_id=parsed_sid or session_id,
                 response_text=result_text or "\n\n".join(messages).strip(),
                 returncode=res.returncode,
-                raw_error=(
+                error_code=HOST_LIMIT if limit else None,
+                raw_error=limit or (
                     f"claude timed out after {timeout_sec}s" if res.timed_out
                     else f"claude exited {res.returncode}: {(res.stderr or res.stdout)[:500]}"
                 ),

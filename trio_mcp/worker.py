@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import traceback
 from pathlib import Path
 
+from trio_mcp.adapters.process import ORIGINAL_PYTHONPATH
 from trio_mcp.relay import _execute_turn, _remove_worker_temp, finish_background_job, write_job_file
 from trio_mcp.store import TrioStore, utc_now_iso
 
@@ -73,6 +75,13 @@ def run_background_job(repo_root: Path, conv_id: str, job_file: Path, adapter_ov
 
 
 def main(argv: list[str] | None = None) -> int:
+    original = os.environ.pop(ORIGINAL_PYTHONPATH, None)
+    if original is not None:
+        python_path = json.loads(original)
+        if python_path is None:
+            os.environ.pop("PYTHONPATH", None)
+        else:
+            os.environ["PYTHONPATH"] = python_path
     args = argv if argv is not None else sys.argv[1:]
     if len(args) != 3:
         sys.stderr.write("Usage: python -m trio_mcp.worker <repo_root> <conv_id> <job_json>\n")

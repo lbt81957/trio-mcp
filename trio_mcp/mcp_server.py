@@ -77,7 +77,7 @@ def _get_store(repo_path: str) -> TrioStore:
 
 
 def _cap_result_lists(data: dict, conv: ConversationRecord) -> dict:
-    for field in ("changed_paths", "write_set_violations", "warnings"):
+    for field in ("changed_paths", "write_set_violations", "pending_ignored_paths", "warnings"):
         if field in data and len(data[field]) > MAX_RESULT_ITEMS:
             data[f"{field}_total"] = len(data[field])
             data[field] = data[field][:MAX_RESULT_ITEMS]
@@ -339,8 +339,8 @@ def trio_retry(
     """Replay the original prompt of a failed, timed-out, or empty conversation in a fresh session.
 
     Reuses its role and harness. Clean-context agy asks get a fresh scratch directory.
-    Dispatch retries require a worker worktree, a verified clean saved diff, and a worktree
-    that still matches its saved base, including its index and untracked files.
+    Worktree dispatch retries require a verified clean diff and a worktree that still matches
+    its saved base. In-place dispatch retries require host_limit and a verified clean diff.
     Returns a new conv_id linked by retry_of.
     Pass the same absolute repo_path used to start the original conversation.
     """
@@ -422,15 +422,21 @@ def trio_apply(
     mode: Literal["patch"] = "patch",
     repo_path: str = ".",
     allow_outside: bool = False,
+    include_ignored: list[str] | None = None,
+    overwrite_ignored: bool = False,
 ) -> str:
     """Apply a finished worker's patch to the caller's working tree after a conflict check.
 
     The patch includes committed, uncommitted and untracked changes since dispatch.
-    Returns files_touched. Set allow_outside=True to override write_set violations.
+    Set include_ignored to repository-relative globs for ignored outputs to copy after the patch.
+    Set overwrite_ignored=True to replace differing files and allow_outside=True to override write_set violations.
     Pass the original absolute repo_path.
     """
     return json.dumps(
-        apply_worktree(_get_store(repo_path), conv_id, mode=mode, allow_outside=allow_outside),
+        apply_worktree(
+            _get_store(repo_path), conv_id, mode=mode, allow_outside=allow_outside,
+            include_ignored=include_ignored, overwrite_ignored=overwrite_ignored,
+        ),
         ensure_ascii=False, indent=2,
     )
 
@@ -462,15 +468,17 @@ def trio_gc(
     apply: bool = False,
     include_unapplied: bool = False,
     prune_db: bool = False,
+    external: bool = False,
 ) -> str:
     """Preview reclaimable trio state in the original repository. Pass an absolute repo_path.
 
     Set apply=True to delete eligible artifacts, include_unapplied=True to include old
-    worktrees with unapplied changes, and prune_db=True to drop expired rows with no artifacts.
+    worktrees with unapplied changes, external=True to include external sessions recorded in
+    this repository, and prune_db=True to drop expired rows with no artifacts.
     """
     result = collect_garbage(
         _repo_root(repo_path), older_than_days=older_than_days, apply=apply,
-        include_unapplied=include_unapplied, prune_db=prune_db,
+        include_unapplied=include_unapplied, prune_db=prune_db, external=external,
     )
     return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
 

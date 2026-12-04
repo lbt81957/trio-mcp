@@ -417,12 +417,17 @@ def diff(
 def apply(
     conv_id: str = typer.Argument(..., help="Worker conv_id (wrk_*)."),
     repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
-    allow_outside: bool = typer.Option(False, "--allow-outside", help="Allow patches outside the worker's write set."),
+    allow_outside: bool = typer.Option(False, "--allow-outside", help="Allow writes outside the worker's write set."),
+    include_ignored: Optional[list[str]] = typer.Option(None, "--include-ignored", help="Copy ignored files matching this repo-relative glob. Repeatable."),
+    overwrite_ignored: bool = typer.Option(False, "--overwrite-ignored", help="Replace differing ignored outputs at the destination."),
 ) -> None:
     """Apply a finished worker's patch to the caller's working tree."""
     try:
-        result = apply_worktree(TrioStore(repo), conv_id, allow_outside=allow_outside)
-    except (KeyError, RuntimeError, ValueError) as exc:
+        result = apply_worktree(
+            TrioStore(repo), conv_id, allow_outside=allow_outside,
+            include_ignored=include_ignored or None, overwrite_ignored=overwrite_ignored,
+        )
+    except (KeyError, OSError, RuntimeError, ValueError) as exc:
         console.print(f"[red]Error:[/red] {escape(str(exc))}")
         raise typer.Exit(1) from exc
     console.print_json(data=result)
@@ -453,12 +458,13 @@ def gc(
     include_unapplied: bool = typer.Option(False, "--include-unapplied", help="Include old worktrees with unapplied changes."),
     prune_db: bool = typer.Option(False, "--prune-db", help="Drop expired conversation rows with no remaining artifacts."),
     json_out: bool = typer.Option(False, "--json", help="Print JSON output."),
+    external: bool = typer.Option(False, "--external", help="Include external harness sessions recorded by this repository."),
 ) -> None:
     """Preview or reclaim expired worktrees and other trio state."""
     try:
         result = collect_garbage(
             repo, older_than_days=older_than_days, apply=apply_changes,
-            include_unapplied=include_unapplied, prune_db=prune_db,
+            include_unapplied=include_unapplied, prune_db=prune_db, external=external,
         )
     except (OSError, RuntimeError, ValueError) as exc:
         result = {"ok": False, "errors": [str(exc)]}
@@ -477,6 +483,8 @@ def gc(
                 items = [escape(item) for item in stats.get("items", [])]
                 if stats.get("omitted"):
                     items.append(f"and {stats['omitted']} more")
+                if stats.get("busy_agy_sessions"):
+                    items.append(f"Retained {stats['busy_agy_sessions']} agy session(s) with SQLite sidecars")
                 table.add_row("\n".join([label, *items]), str(stats["count"]), f"{stats['bytes']:,}")
             table.add_row("Total", str(result["total"]["count"]), f"{result['total']['bytes']:,}")
             console.print(table)

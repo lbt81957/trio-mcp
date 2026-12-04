@@ -21,6 +21,8 @@ STRIPPED_ENV_KEYS = {
     "CLAUDE_CODE_SSE_PORT",
     "CLAUDE_CODE_PARENT_PID",
 }
+SOURCE_ROOT = Path(__file__).resolve().parents[2]
+ORIGINAL_PYTHONPATH = "TRIO_ORIGINAL_PYTHONPATH"
 
 
 @dataclass
@@ -44,6 +46,16 @@ def build_clean_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
     env["PYTHONIOENCODING"] = "utf-8"
     if extra_env:
         env.update(extra_env)
+    env.pop(ORIGINAL_PYTHONPATH, None)
+    python_path = env.get("PYTHONPATH")
+    if python_path is not None:
+        entries = python_path.split(os.pathsep)
+        filtered = [entry for entry in entries if not entry or Path(os.path.normpath(entry)) != SOURCE_ROOT]
+        if filtered != entries:
+            if filtered:
+                env["PYTHONPATH"] = os.pathsep.join(filtered)
+            else:
+                env.pop("PYTHONPATH")
     return env
 
 

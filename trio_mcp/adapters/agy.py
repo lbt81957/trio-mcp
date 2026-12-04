@@ -8,7 +8,7 @@ import shutil
 from contextlib import ExitStack
 from pathlib import Path
 
-from trio_mcp.adapters.base import AdapterHealth, TurnResult
+from trio_mcp.adapters.base import HOST_LIMIT, AdapterHealth, TurnResult, host_limit_error
 from trio_mcp.adapters.process import run_cli_subprocess
 from trio_mcp.workspace import temporary_workspace
 
@@ -206,18 +206,32 @@ class AgyAdapter:
         if denied:
             diagnostics = f"\nagy denied_actions: {', '.join(dict.fromkeys(denied))}{diagnostics}"
 
-        if res.returncode != 0:
+        final_response = str(payload.get("response") or "").strip()
+        status = str(payload.get("status", ""))
+        ok = status.upper() == "SUCCESS" or (not status and bool(final_response))
+        response_text = final_response
+        if ok and final_response and messages:
+            response_text = messages[-1].strip() or final_response
+        limit = None if res.timed_out else host_limit_error(
+            self.name, response_text,
+            stderr=res.stderr, returncode=res.returncode, diagnostic=f"{status}\n{payload.get('error') or ''}",
+            response_fallback=messages[-1] if messages else res.stdout,
+        )
+        if not res.timed_out and not limit and final_response != response_text:
+            limit = host_limit_error(self.name, final_response)
+        if res.returncode != 0 or limit:
             return TurnResult(
                 adapter_name=self.name,
                 ok=False,
                 model=model,
                 session_id=parsed_sid or session_id,
-                response_text="\n\n".join(messages).strip() or str(payload.get("response") or "").strip(),
+                response_text=response_text if limit else "\n\n".join(messages).strip() or final_response,
                 returncode=res.returncode,
-                raw_error=(
+                error_code=HOST_LIMIT if limit else None,
+                raw_error=(limit or (
                     f"agy timed out after {timeout_sec}s" if res.timed_out
                     else f"agy exited {res.returncode}: {(res.stderr or res.stdout)[:500]}"
-                ) + diagnostics,
+                )) + diagnostics,
                 duration_sec=res.duration_sec,
                 stdout_log=str(res.stdout_log) if res.stdout_log else None,
                 stderr_log=str(res.stderr_log) if res.stderr_log else None,
@@ -241,13 +255,7 @@ class AgyAdapter:
                 cli_log=str(cli_log),
             )
 
-        final_response = str(payload.get("response") or "").strip()
-        status = str(payload.get("status", ""))
         usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
-        ok = status.upper() == "SUCCESS" or (not status and bool(final_response))
-        response_text = final_response
-        if ok and final_response and messages:
-            response_text = messages[-1].strip() or final_response
 
         return TurnResult(
             adapter_name=self.name,

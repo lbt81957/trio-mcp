@@ -23,7 +23,11 @@ from trio_mcp._subprocess import CREATE_NO_WINDOW
 
 logger = logging.getLogger(__name__)
 HUNK_HEADER = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
-WORKTREE_EXCLUDES = (b".pytest_tmp/", b".pytest_cache/", b"__pycache__/", b"*.pyc")
+CACHE_DIRECTORIES = (".pytest_tmp", ".pytest_cache", "__pycache__")
+CACHE_PATHSPECS = tuple(f":(top,exclude,glob)**/{name}/**" for name in CACHE_DIRECTORIES) + (
+    ":(top,exclude,glob)**/*.pyc",
+)
+LEGACY_EXCLUDE_BLOCK = ("/\n".join(CACHE_DIRECTORIES) + "/\n*.pyc\n").encode("ascii")
 
 
 def git_environment(index_file: Path | None = None, object_dir: Path | None = None) -> dict[str, str]:
@@ -59,19 +63,26 @@ def git_root(cwd: Path) -> Path:
     return Path(git_run(cwd, "rev-parse", "--show-toplevel").stdout.strip()).resolve()
 
 
-def add_worktree_excludes(cwd: Path) -> None:
-    # Git shares info/exclude between linked worktrees of this repository.
-    location = git_run(cwd, "rev-parse", "--git-path", "info/exclude").stdout.rstrip("\r\n")
-    exclude = cwd / location
-    exclude.parent.mkdir(parents=True, exist_ok=True)
-    with exclude.open("a+b") as file:
-        file.seek(0)
+def remove_legacy_worktree_excludes(cwd: Path) -> None:
+    # The old writer had no marker. A partial match could be the user's own rules.
+    location = git_run(cwd, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude").stdout.rstrip("\r\n")
+    exclude = Path(location)
+    if not exclude.is_file() or _is_link(exclude) or exclude.resolve() != exclude:
+        return
+    with exclude.open("rb") as file:
         existing = file.read()
-        lines = set(existing.splitlines())
-        missing = [rule for rule in WORKTREE_EXCLUDES if rule not in lines]
-        if missing:
-            separator = b"\n" if existing and not existing.endswith(b"\n") else b""
-            file.write(separator + b"\n".join(missing) + b"\n")
+    match = re.search(rb"^" + re.escape(LEGACY_EXCLUDE_BLOCK), existing, re.MULTILINE)
+    if match:
+        with exclude.open("r+b") as file:
+            if file.read() == existing:
+                file.seek(0)
+                file.write(existing[:match.start()] + existing[match.end():])
+                file.truncate()
+
+
+def is_cache_artifact(relative: str) -> bool:
+    parts = relative.split("/")
+    return parts[-1].endswith(".pyc") or any(part in CACHE_DIRECTORIES for part in parts[:-1])
 
 
 def git_paths(
@@ -81,14 +92,14 @@ def git_paths(
 
 
 def untracked_paths(cwd: Path) -> list[str]:
-    return git_paths(cwd, "ls-files", "--others", "--exclude-standard")
+    return git_paths(cwd, "ls-files", "--others", "--exclude-standard", "--", *CACHE_PATHSPECS)
 
 
 def git_patch(cwd: Path, *refs: str, object_dir: Path | None = None) -> bytes:
     return git_run(
         cwd, "diff", "--binary", "--full-index", "--no-color", "--no-renames",
         "--src-prefix=a/", "--dst-prefix=b/", "--no-ext-diff", "--no-textconv",
-        "--ignore-submodules=none", *refs, "--", binary=True, object_dir=object_dir,
+        "--ignore-submodules=none", *refs, "--", *CACHE_PATHSPECS, binary=True, object_dir=object_dir,
     ).stdout
 
 
@@ -193,7 +204,8 @@ def _temporary_index(cwd: Path, *, copy_index: bool = False):
 
 def changed_git_paths(cwd: Path, base: str, *refs: str, object_dir: Path | None = None) -> list[str]:
     paths = git_paths(
-        cwd, "diff", "--name-only", "--no-renames", "--ignore-submodules=none", base, *refs, object_dir=object_dir,
+        cwd, "diff", "--name-only", "--no-renames", "--ignore-submodules=none", base, *refs,
+        "--", *CACHE_PATHSPECS, object_dir=object_dir,
     )
     return sorted(set(paths if refs else paths + untracked_paths(cwd)))
 
@@ -205,8 +217,8 @@ def worker_patch(cwd: Path, base: str, *, ignored_outputs: list[str] | None = No
         objects = index.parent / "objects"
         (objects / "info").mkdir(parents=True)
         (objects / "info" / "alternates").write_bytes(os.fsencode(existing) + b"\n")
-        git_run(cwd, "add", "-A", "--", ".", index_file=index, object_dir=objects)
-        _add_paths(cwd, ignored_outputs or [], index, objects)
+        git_run(cwd, "add", "-A", "--", ".", *CACHE_PATHSPECS, index_file=index, object_dir=objects)
+        _add_paths(cwd, [path for path in ignored_outputs or [] if not is_cache_artifact(path)], index, objects)
         tree = git_run(cwd, "write-tree", index_file=index, object_dir=objects).stdout.strip()
         return git_patch(cwd, base, tree, object_dir=objects), changed_git_paths(cwd, base, tree, object_dir=objects)
 
@@ -544,12 +556,68 @@ def _require_file_state(cwd: Path, relative: str, expected: FileFingerprint | No
         raise ValueError(error)
 
 
+def ignored_untracked_paths(cwd: Path) -> list[str]:
+    return git_paths(
+        cwd, "ls-files", "--others", "--ignored", "--exclude-standard", "--", ":(top,exclude).trio", *CACHE_PATHSPECS,
+    )
+
+
+def matching_ignored_paths(cwd: Path, patterns: list[str]) -> list[str]:
+    if not patterns:
+        return []
+    globs = [_segments(pattern) for pattern in patterns]
+    return sorted({
+        path for path in ignored_untracked_paths(cwd)
+        if any(_path_match(_segments(path), glob, fnmatchcase) for glob in globs)
+    })
+
+
+def copy_ignored_file(source: Path, cwd: Path, relative: str, *, overwrite: bool) -> bool:
+    original = _safe_target(source, relative)
+    target = _safe_target(cwd, relative)
+    info = original.stat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("Source is not a regular file.")
+    if target.exists() and not target.is_file():
+        raise ValueError("Destination is not a regular file.")
+    existing = _file_fingerprint(target)
+    if existing is not None:
+        original_state = _file_fingerprint(original)
+        if original_state is None:
+            raise ValueError("Source changed during delivery.")
+        if existing[2] == original_state[2]:
+            return False
+        if not overwrite:
+            raise ValueError("Destination has different content. Use overwrite_ignored=True to replace it.")
+
+    def verify():
+        _require_file_state(cwd, relative, existing, f"Caller changed {relative} during ignored file delivery.")
+        current = _safe_target(source, relative).stat()
+        if (current.st_ino, current.st_size, current.st_mtime_ns) != (info.st_ino, info.st_size, info.st_mtime_ns):
+            raise ValueError("Source changed during delivery.")
+
+    with _file_transaction() as (rollback, conflicts):
+        _make_parents(cwd, target, rollback, conflicts)
+        _replace_file(target, original, info.st_mode, verify=verify)
+    return True
+
+
+def ignored_file_metadata(cwd: Path) -> dict[str, tuple[int, ...]]:
+    # A direct dispatch can have gigabytes of ignored results. Observe writes without reading those files.
+    files = {}
+    for rel in ignored_untracked_paths(cwd):
+        try:
+            info = (cwd / rel).lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        files[rel] = (info.st_mode, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return files
+
+
 def file_fingerprints(cwd: Path, *, include_ignored: bool = False) -> dict[str, FileFingerprint]:
-    files = git_paths(cwd, "ls-files", "--cached", "--others", "--exclude-standard")
+    files = git_paths(cwd, "ls-files", "--cached", "--others", "--exclude-standard", "--", *CACHE_PATHSPECS)
     if include_ignored:
-        files.extend(git_paths(
-            cwd, "ls-files", "--others", "--ignored", "--exclude-standard", "--", ":(top,exclude).trio",
-        ))
+        files.extend(ignored_untracked_paths(cwd))
     fingerprints = {}
     linked_directories = {}
     for rel in set(files):
@@ -646,7 +714,9 @@ def ignored_paths(cwd: Path, paths: list[str]) -> list[str]:
 
 def ignored_existing_paths(cwd: Path, paths: list[str]) -> list[str]:
     unsafe = set(forbidden_write_paths(cwd, paths))
-    return ignored_paths(cwd, [path for path in paths if path not in unsafe and (cwd / path).is_file()])
+    return ignored_paths(cwd, [
+        path for path in paths if path not in unsafe and not is_cache_artifact(path) and (cwd / path).is_file()
+    ])
 
 
 def apply_file_blocks(

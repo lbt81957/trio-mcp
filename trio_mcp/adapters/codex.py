@@ -6,15 +6,16 @@ import json
 from pathlib import Path
 from typing import Any
 
-from trio_mcp.adapters.base import AdapterHealth, TurnResult
+from trio_mcp.adapters.base import HOST_LIMIT, AdapterHealth, TurnResult, host_limit_error
 from trio_mcp.adapters.process import resolve_cli_command, run_cli_subprocess
 
 
-def _parse_codex_jsonl(stdout: str) -> tuple[str | None, str | None, dict[str, Any], list[str]]:
+def _parse_codex_jsonl(stdout: str) -> tuple[str | None, str | None, dict[str, Any], list[str], str]:
     session_id: str | None = None
     observed_model: str | None = None
     usage: dict[str, Any] = {}
     messages: list[str] = []
+    errors = []
 
     for line in stdout.splitlines():
         line = line.strip()
@@ -23,6 +24,8 @@ def _parse_codex_jsonl(stdout: str) -> tuple[str | None, str | None, dict[str, A
         try:
             ev = json.loads(line)
         except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict):
             continue
         if ev.get("type") == "thread.started":
             session_id = ev.get("thread_id") or session_id
@@ -34,8 +37,12 @@ def _parse_codex_jsonl(stdout: str) -> tuple[str | None, str | None, dict[str, A
                 messages.append(item["text"])
         if ev.get("type") == "turn.completed" and isinstance(ev.get("usage"), dict):
             usage = ev["usage"]
+        if ev.get("type") in {"turn.failed", "error"}:
+            error = ev.get("error") or ev.get("message")
+            if error:
+                errors.append(str(error))
 
-    return session_id, observed_model, usage, messages
+    return session_id, observed_model, usage, messages, "\n".join(errors)
 
 
 class CodexAdapter:
@@ -126,11 +133,16 @@ class CodexAdapter:
             run_id=run_id,
             extra_env=extra_env,
         )
-        parsed_sid, observed_model, usage, messages = _parse_codex_jsonl(res.stdout)
+        parsed_sid, observed_model, usage, messages, diagnostic = _parse_codex_jsonl(res.stdout)
         effective_sid = parsed_sid or session_id
         effective_model = observed_model or model
 
-        if res.returncode != 0:
+        limit = None if res.timed_out else host_limit_error(
+            self.name, messages[-1] if messages else "",
+            stderr=res.stderr, returncode=res.returncode, diagnostic=diagnostic,
+            response_fallback=res.stdout if not messages else "",
+        )
+        if res.returncode != 0 or limit:
             return TurnResult(
                 adapter_name=self.name,
                 ok=False,
@@ -138,7 +150,8 @@ class CodexAdapter:
                 session_id=effective_sid,
                 response_text="\n\n".join(messages).strip(),
                 returncode=res.returncode,
-                raw_error=(
+                error_code=HOST_LIMIT if limit else None,
+                raw_error=limit or (
                     f"codex timed out after {timeout_sec}s" if res.timed_out
                     else f"codex exited {res.returncode}: {(res.stderr or res.stdout)[:500]}"
                 ),

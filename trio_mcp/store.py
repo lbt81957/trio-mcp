@@ -29,7 +29,8 @@ class AcceptanceResult(BaseModel):
 
 _DISPATCH_FIELDS = {
     "snapshot", "snapshot_sha", "snapshot_overlay_hash", "snapshot_skipped_paths", "write_set", "write_mode",
-    "changed_paths", "block_paths", "write_set_violations", "warnings", "acceptance", "extra_read_dirs", "diff_status",
+    "changed_paths", "block_paths", "pending_ignored_paths", "write_set_violations", "warnings", "acceptance",
+    "extra_read_dirs", "diff_status",
 }
 
 
@@ -65,6 +66,7 @@ class ConversationRecord(BaseModel):
     extra_read_dirs: list[str] = Field(default_factory=list)
     changed_paths: list[str] = Field(default_factory=list)
     block_paths: list[str] = Field(default_factory=list)
+    pending_ignored_paths: list[str] = Field(default_factory=list, repr=False)
     write_set_violations: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     accept_cmd: str | list[str] | None = Field(default=None, exclude=True)

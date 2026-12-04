@@ -50,7 +50,8 @@ class FakeAdapter:
 
 def git(repo, *args, check=True):
     return subprocess.run(
-        ["git", "-C", str(repo), *args], check=check, capture_output=True, text=True, encoding="utf-8"
+        ["git", "-C", str(repo), *args], check=check, capture_output=True, text=True, encoding="utf-8",
+        creationflags=CREATE_NO_WINDOW,
     )
 
 
@@ -1262,7 +1263,8 @@ def test_worker_temp_cleanup_removes_read_only_git_objects(store):
     assert not (store.tmp_dir / "wrk_readonly").exists()
 
 
-def test_detached_worker_passes_temp_to_the_cli_and_publishes_completion(store, tmp_path, monkeypatch):
+@pytest.mark.parametrize("original_path", [False, True])
+def test_detached_worker_passes_clean_env_to_the_cli(store, tmp_path, monkeypatch, original_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     stub = bin_dir / "stub_codex.py"
@@ -1270,7 +1272,7 @@ def test_detached_worker_passes_temp_to_the_cli_and_publishes_completion(store, 
         "import json, os, pathlib\n"
         "temp = pathlib.Path(os.environ['TEMP'])\n"
         "(temp / 'stub-scratch').touch()\n"
-        "text = json.dumps([os.environ[k] for k in ('TMP', 'TEMP', 'TMPDIR')])\n"
+        "text = json.dumps([os.environ.get(k) for k in ('TMP', 'TEMP', 'TMPDIR', 'PYTHONPATH', 'TRIO_ORIGINAL_PYTHONPATH')])\n"
         "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': text}}))\n",
         encoding="utf-8",
     )
@@ -1281,16 +1283,88 @@ def test_detached_worker_passes_temp_to_the_cli_and_publishes_completion(store, 
         command.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(stub))}\n", encoding="utf-8")
         command.chmod(0o755)
     monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
+    project_path = str(tmp_path / "project python libraries")
+    if original_path:
+        monkeypatch.setenv("PYTHONPATH", project_path)
+    else:
+        monkeypatch.delenv("PYTHONPATH", raising=False)
 
     launch = relay.dispatch_peer(store, prompt="Run the stub", background=True, use_worktree=False).conversation
     conv = wait_for_worker(store, launch.conv_id)
     assert conv.status == "done", conv.error
     temp = store.tmp_dir / conv.conv_id
-    assert json.loads(conv.last_response) == [str(temp)] * 3
+    assert json.loads(conv.last_response) == [str(temp)] * 3 + [project_path if original_path else None, None]
     assert not temp.exists()
     assert store.response_path(conv.conv_id).read_text(encoding="utf-8") == conv.last_response
     log = store.logs_dir / f"{conv.conv_id}.worker.log"
     assert log.read_text(encoding="utf-8").splitlines()[-1] == f"DONE {conv.updated_at}"
+
+
+def test_harness_env_filters_only_the_trio_source_path(monkeypatch, tmp_path):
+    original = os.pathsep.join((str(tmp_path), "", "relative/lib"))
+    source = str(Path(relay.__file__).resolve().parents[1])
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join((source, original, source)))
+    assert build_clean_env()["PYTHONPATH"] == original
+    assert "PYTHONPATH" not in build_clean_env({"PYTHONPATH": source})
+
+
+@pytest.mark.parametrize("harness,message,stderr,returncode,is_limit", [
+    ("claude", "You've hit your session limit · resets 12:50pm (America/Halifax)", "", 0, True),
+    ("claude", "Usage limit · resets tomorrow", "", 0, True),
+    ("codex", "You've hit your usage limit", "", 0, True),
+    ("codex", "", "ERROR: rate limit reached\nRetry after 12:50pm", 1, True),
+    ("codex", "   ", "ERROR: rate limit reached", 0, True),
+    ("codex", None, "ERROR: rate limit reached", 0, True),
+    ("codex", "Done. Tests pass.", "ERROR: rate limit reached", 0, False),
+    ("agy", "RESOURCE_EXHAUSTED", "", 0, True),
+    ("agy", "", "API error: quota exceeded", 1, True),
+    ("codex", "", "", 429, True),
+    ("codex", "Rate limit reached is a string in the fixture. " * 12, "", 0, False),
+    ("codex", "The docs explain what to do when a rate limit is reached.", "", 0, False),
+])
+def test_harness_limit_notices_are_failed_turns(store, harness, message, stderr, returncode, is_limit):
+    event = {
+        "claude": {"type": "result", "result": message},
+        "codex": {"type": "item.completed", "item": {"type": "agent_message", "text": message}}
+        if message is not None else {"type": "thread.started", "thread_id": "codex-session"},
+        "agy": {"event": "result", "result": {"status": "SUCCESS", "response": message}},
+    }[harness]
+    module = {"claude": claude, "codex": codex, "agy": agy}[harness]
+    lookup = "_find_agy_binary" if harness == "agy" else "resolve_cli_command"
+    binary = harness if harness == "agy" else ([harness], harness)
+    process = ProcessResult(returncode, json.dumps(event), stderr, 0)
+    with patch.object(module, lookup, return_value=binary), patch.object(module, "run_cli_subprocess", return_value=process):
+        result = mcp_call("trio_ask", to=harness, prompt="Review options", repo_path=str(store.repo_root), background=False)
+    assert (result["status"], result["error_code"]) == (("failed", "host_limit") if is_limit else ("done", None))
+    if "12:50pm" in (message or "") + stderr:
+        assert "12:50pm" in result["error"]
+
+
+@pytest.mark.parametrize("edit_kind", [None, "tracked", "ignored", "staged"])
+def test_retry_in_place_host_limit_requires_no_changes(store, edit_kind):
+    repo = store.repo_root
+    (repo / ".git/info/exclude").write_text("ignored.out\n", encoding="utf-8")
+    adapter = FakeAdapter()
+
+    def limit(**kwargs):
+        if edit_kind == "staged":
+            stage_index_only_edit(kwargs["cwd"])
+        elif edit_kind:
+            path = "ignored.out" if edit_kind == "ignored" else "tracked.txt"
+            (kwargs["cwd"] / path).write_text("changed\n", encoding="utf-8")
+        return TurnResult(adapter_name="codex", ok=False, raw_error="Usage limit", error_code="host_limit")
+
+    with patch.object(adapter, "run_turn", side_effect=limit):
+        conv = relay.dispatch_peer(store, prompt="Original prompt", use_worktree=False, adapter_override=adapter).conversation
+    assert conv.diff_status == ("changed" if edit_kind else "clean")
+    args = {"conv_id": conv.conv_id, "repo_path": str(repo), "background": False}
+    with patch("trio_mcp.relay.get_adapter", return_value=adapter):
+        result = mcp_call("trio_retry", **args)
+    if edit_kind:
+        assert result["error_code"] == "invalid_argument" and not adapter.calls
+    else:
+        assert (result["retry_of"], result["status"], result["cwd"]) == (conv.conv_id, "done", conv.cwd)
+        assert adapter.calls[0]["prompt"] == "Original prompt" and adapter.calls[0]["session_id"] is None
 
 
 def test_retry_can_recover_a_legacy_background_prompt(store):
@@ -2512,25 +2586,159 @@ def test_mcp_caps_path_and_warning_output_without_changing_stored_data(store):
     assert store.get_conversation(conv_id).warnings == conv.warnings
 
 
+def test_gc_external_sessions_only_matches_old_recorded_ids(store, isolated_home):
+    old = "2000-01-01T00:00:00+00:00"
+    agy_id = "11111111-1111-4111-8111-111111111111"
+    busy_id = "22222222-2222-4222-8222-222222222222"
+    codex_root = isolated_home / ".codex/sessions/2000/01/01"
+    rollout = "rollout-2000-01-01T00-00-00-"
+    claude_root = isolated_home / ".claude/projects/cwd-slug"
+    agy_root = isolated_home / ".gemini/antigravity-cli"
+    expired = [
+        codex_root / f"{rollout}exact.jsonl", claude_root / "claude-owned.jsonl",
+        agy_root / "conversations" / f"{agy_id}.db", agy_root / "brain" / agy_id / "artifact.md",
+    ]
+    retained = [
+        codex_root / f"{rollout}not-exact.jsonl", codex_root / f"{rollout}recent.jsonl",
+        claude_root / "shared.jsonl", claude_root / "unowned.jsonl", claude_root / "nested/claude-owned.jsonl",
+        agy_root / "conversations" / f"{busy_id}.db", agy_root / "conversations" / f"{busy_id}.db-wal",
+        isolated_home / ".gemini/antigravity/conversations" / f"{agy_id}.db",
+    ]
+    for path in expired + retained:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"session")
+    for number, (harness, session_id, status, updated_at) in enumerate([
+        ("codex", "exact", "done", old), ("claude", "claude-owned", "failed", old),
+        ("agy", agy_id, "timeout", old), ("agy", busy_id, "done", old),
+        ("codex", "recent", "done", utc_now_iso()), ("claude", "shared", "running", old),
+        ("claude", "shared", "done", old),
+    ]):
+        store.save_conversation(ConversationRecord(
+            conv_id=f"conv_external_{number}", harness=harness, remote_session_id=session_id,
+            status=status, mode="ask", cwd=str(store.repo_root), created_at=old, updated_at=updated_at,
+        ))
+    args = {"repo_path": str(store.repo_root), "prune_db": True}
+    assert "external_sessions" not in mcp_call("trio_gc", **args)["categories"]
+    preview = mcp_call("trio_gc", external=True, **args)
+    sessions = preview["categories"]["external_sessions"]
+    assert sessions["busy_agy_sessions"] == 1 and set(sessions["items"]) == {str(path) for path in expired}
+    assert all(path.exists() for path in expired + retained)
+    result = CliRunner().invoke(cli.app, ["gc", "--repo", str(store.repo_root), "--external", "--apply", "--prune-db", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["categories"]["external_sessions"]["count"] == 4
+    assert not any(path.exists() for path in expired) and all(path.exists() for path in retained)
+    with pytest.raises(KeyError):
+        store.get_conversation("conv_external_0")
+    assert store.get_conversation("conv_external_3").remote_session_id == busy_id
+    recent = store.get_conversation("conv_external_4")
+    recent.updated_at = old
+    store.save_conversation(recent)
+    assert mcp_call("trio_gc", repo_path=str(store.repo_root), external=True, apply=True)["ok"]
+    assert not store.get_conversation(recent.conv_id).resumable
+
+
+def test_apply_copies_ignored_outputs_with_per_file_conflict_checks(store):
+    repo = store.repo_root
+    (repo / ".git/info/exclude").write_text("results/\n", encoding="utf-8")
+    (repo / "results").mkdir()
+    (repo / "results/same.json").write_bytes(b"same")
+    (repo / "results/conflict.json").write_bytes(b"caller's output")
+
+    def edit(cwd):
+        (cwd / "results").mkdir()
+        (cwd / "results/new.json").write_bytes(b"\x00\xff")
+        (cwd / "results/same.json").write_bytes(b"same")
+        (cwd / "results/conflict.json").write_bytes(b"worker output")
+        (cwd / "results/outside.json").write_bytes(b"outside")
+        (cwd / "results/unmatched.txt").write_bytes(b"unmatched")
+        (cwd / "results/cache.pyc").write_bytes(b"cache")
+        (cwd / "tracked.txt").write_bytes(b"patch\n")
+
+    conv = relay.dispatch_peer(store, prompt="Produce files", write_set=[
+        "tracked.txt", "results/new.json", "results/same.json", "results/conflict.json",
+    ], adapter_override=FakeAdapter(edit=edit)).conversation
+    result = mcp_call("trio_apply", repo_path=str(repo), conv_id=conv.conv_id, include_ignored=["results/**/*.json"])
+    ignored = result["ignored"]
+    assert not result["ok"] and result["files_touched"] == ["tracked.txt"]
+    assert ignored["copied"] == ["results/new.json"] and ignored["skipped_identical"] == ["results/same.json"]
+    assert [entry["path"] for entry in ignored["refused"]] == ["results/conflict.json", "results/outside.json"]
+    assert (repo / "results/conflict.json").read_bytes() == b"caller's output"
+    assert (repo / "results/new.json").read_bytes() == b"\x00\xff"
+    assert not relay.cleanup_worktree(store, conv.conv_id)["cleaned"]
+    command = [
+        "apply", conv.conv_id, "--repo", str(repo), "--include-ignored", "results/**/*.json",
+        "--include-ignored", "results/*.txt", "--allow-outside", "--overwrite-ignored",
+    ]
+    result = CliRunner().invoke(cli.app, command)
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["ignored"]["copied_total"] == 3
+    assert (repo / "results/conflict.json").read_bytes() == b"worker output"
+    assert not (repo / "results/cache.pyc").exists()
+
+    batch = Path(conv.cwd) / "results/batch"
+    batch.mkdir()
+    for index in range(35):
+        (batch / f"{index}.json").touch()
+    args = {"repo_path": str(repo), "conv_id": conv.conv_id, "allow_outside": True}
+    capped = mcp_call("trio_apply", **args, include_ignored=["results/batch/*.json"])["ignored"]
+    assert capped["copied_total"] == 35 and len(capped["copied"]) == 30
+    assert mcp_call("trio_apply", **args, include_ignored=[".trio/**"])["error_code"] == "invalid_argument"
+
+
+def test_apply_patch_conflict_copies_no_ignored_outputs(store):
+    repo = store.repo_root
+    (repo / ".git/info/exclude").write_text("artifact.*\n", encoding="utf-8")
+
+    def edit(cwd):
+        (cwd / "tracked.txt").write_bytes(b"worker edit\n")
+        (cwd / "artifact.bin").write_bytes(b"output")
+
+    conv = relay.dispatch_peer(store, prompt="Produce files", adapter_override=FakeAdapter(edit=edit)).conversation
+    (repo / "tracked.txt").write_bytes(b"caller conflict\n")
+    result = mcp_call("trio_apply", repo_path=str(repo), conv_id=conv.conv_id, include_ignored=["artifact.*"])
+    assert result["error_code"] == "operation_failed"
+    assert not (repo / "artifact.bin").exists()
+
+
 def test_worker_git_excludes_keep_generated_files_out_of_diff_and_apply(store):
     ignore = store.repo_root / ".git" / "info" / "exclude"
     ignore.write_bytes(b"existing.ignore")
-    artifacts = [".pytest_tmp/report", ".pytest_cache/cache", "pkg/__pycache__/module", "pkg/module.pyc"]
+    artifacts = [".pytest_tmp/report", ".pytest_cache/cache", "pkg/__pycache__/module", "pkg/module.pyc", "root.pyc"]
 
     def edit(cwd):
         for path in artifacts + ["existing.ignore", "deliver.txt"]:
             target = cwd / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(b"output")
+        git(cwd, "add", "-f", "root.pyc")
+        git(cwd, "commit", "-m", "Worker generated a cache file")
 
     conv = relay.dispatch_peer(store, prompt="Build", adapter_override=FakeAdapter(edit=edit)).conversation
     assert conv.changed_paths == ["deliver.txt"]
-    assert git(conv.cwd, "check-ignore", *artifacts).stdout.splitlines() == artifacts
+    assert not git(conv.cwd, "check-ignore", *artifacts, check=False).stdout
+    assert ignore.read_bytes() == b"existing.ignore"
+    patch, paths = workspace.worker_patch(Path(conv.cwd), conv.base_sha)
+    assert paths == ["deliver.txt"] and not any(path.encode() in patch for path in artifacts)
     assert relay.apply_worktree(store, conv.conv_id)["files_touched"] == ["deliver.txt"]
     assert not any((store.repo_root / path).exists() for path in artifacts)
-    relay.dispatch_peer(store, prompt="Build again", adapter_override=FakeAdapter())
-    lines = ignore.read_bytes().splitlines()
-    assert lines[0] == b"existing.ignore" and len(lines) == len(set(lines)) == 5
+    assert ignore.read_bytes() == b"existing.ignore"
+
+
+@pytest.mark.parametrize("via_gc", [False, True])
+def test_legacy_exclude_cleanup_removes_only_the_exact_block(store, via_gc):
+    exclude = store.repo_root / ".git/info/exclude"
+    before = b"# user rules\r\n*.pyc\r\ncustom/\n"
+    after = b"# user rules below the legacy block\n.pytest_tmp/\n"
+    legacy = b".pytest_tmp/\n.pytest_cache/\n__pycache__/\n*.pyc\n"
+    exclude.write_bytes(before + legacy + after)
+    if via_gc:
+        args = {"repo_path": str(store.repo_root)}
+        assert mcp_call("trio_gc", **args)["ok"]
+        assert exclude.read_bytes() == before + legacy + after
+        assert mcp_call("trio_gc", apply=True, **args)["ok"]
+    else:
+        relay.dispatch_peer(store, prompt="Build", adapter_override=FakeAdapter())
+    assert exclude.read_bytes() == before + after
 
 
 def test_doctor_reports_trio_disk_usage(store, monkeypatch):

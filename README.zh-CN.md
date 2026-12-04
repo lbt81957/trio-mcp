@@ -85,12 +85,15 @@ trio setup-mcp --target all --apply    # 也可以指定 --target claude | codex
 - `write_set` 用相对于仓库的 glob 指定建议写入范围，`**` 匹配多层目录。状态会列出越界路径，原地任务会提示范围重叠。
 - `accept_cmd` 或 `[acceptance] cmd` 接收参数数组（如 `["python", "-m", "pytest"]`）或按 shell 引号规则解析的字符串。trio 会在 worker 目录之外查找可执行文件，使用清理后的环境直接运行。对 worktree 任务，trio 会在原仓库根目录依次检查 `.venv` 和 `venv`。找到含有 `Scripts/python.exe`（Windows）或 `bin/python`（POSIX）的环境后，设置 `VIRTUAL_ENV`，并把该环境的可执行文件目录放到 `PATH` 最前面。
 - 验收结束后，状态会记录退出码及最后 50 行输出。验收退出码非零或超时时，trio 会设置 `error_code=acceptance_failed`，添加警告和摘要前缀，并保留 worker 状态。`trio_apply` 仍可交付补丁，并返回验收警告。
+- 宿主用量达到上限时，本轮任务会以 `error_code=host_limit` 失败，错误信息会保留可用的额度重置时间。额度恢复后可用 `trio_retry` 开启新会话。如果 trio 确认受限的一轮没有改动文件，也可以重试原地派发（`worktree=False`）。
+- 用 `trio_apply(include_ignored=["results/**"])` 或 `trio apply WRK_ID --include-ignored 'results/**'` 在补丁成功后复制匹配的 Git 忽略文件。CLI 参数可多次传入。结果会列出已复制、内容相同和拒绝复制的文件。覆盖内容不同的文件需传 `overwrite_ignored=True` 或 `--overwrite-ignored`，写入范围限制同样适用。
 - 后台派发或续聊会返回 `wait_cmd`。在 Bash 中后台运行它，即可在进程退出时收到结果。也可以运行 `trio wait <conv_id> [--repo PATH] [--timeout SEC] [--interval SEC] [--json]`。默认使用当前目录，最多等待 3600 秒，每 3 秒检查一次。退出码 0 表示成功，1 表示 worker 或验收失败，2 表示等待超时，3 表示找不到会话或仓库。
 - 升级 trio 后需重启 MCP 宿主以刷新工具参数。服务端可从 `.trio/roles.toml` 的 `[dispatch] allow_unsandboxed_write`、`[status] include_diff` / `full`，或环境变量 `TRIO_ALLOW_UNSANDBOXED_WRITE`、`TRIO_INCLUDE_DIFF`、`TRIO_FULL` 取默认值。优先级从高到低为显式参数、环境变量、TOML。
 
 ## 清理磁盘空间
 
 - 运行 `trio gc --repo PATH` 或 `trio_gc(repo_path=PATH)` 预览可回收的 worktree、日志、回复和临时目录。加 `--apply` 或 `apply=True` 才会删除。默认时间阈值为七天，可用 `--older-than-days` / `older_than_days` 调整。运行中的任务会保留，回收含未应用改动的 worktree 需加 `--include-unapplied` / `include_unapplied=True`。加 `--prune-db` / `prune_db=True` 可在产物清理完后删除过期记录。
+- 加 `--external` 或 `external=True` 可纳入与本仓库过期任务的会话 ID 匹配的 Codex、Claude 和 agy 会话文件。实际回收后，这些会话无法通过 `trio_reply` 恢复。如果同时使用 `--prune-db`，GC 会先回收会话文件，再移除相应记录。
 - 应用成功会记录补丁信息，worktree 可留待 GC 或手动清理。运行 `trio doctor --repo PATH --json` 查看 `.trio` 各子目录的大小。GC 预览会显示文件大小，数据库回收空间在压缩后统计。
 - worker worktree 通过仓库本地的 Git 排除规则忽略常见 Python 和 pytest 产物。请把 pytest 的 base temp 目录放在 worktree 外，worker 已为临时文件提供独立目录。
 

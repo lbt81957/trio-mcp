@@ -22,14 +22,17 @@ from pydantic import BaseModel
 from trio_mcp._subprocess import CREATE_NO_WINDOW
 from trio_mcp.acceptance import acceptance_args, run_acceptance
 from trio_mcp.adapters import AgyAdapter, ClaudeAdapter, CodexAdapter, TurnResult
+from trio_mcp.adapters.base import HOST_LIMIT, host_limit_error
+from trio_mcp.adapters.process import ORIGINAL_PYTHONPATH, SOURCE_ROOT
 from trio_mcp.config import allow_write_default, load_roles, repo_settings, resolve_target, setting_section, snapshot_limit
 from trio_mcp.store import IN_PROGRESS, ConversationRecord, TrioStore, utc_now_iso
 from trio_mcp.workspace import (
-    add_worktree_excludes,
+    CACHE_PATHSPECS,
     apply_file_blocks,
     apply_worker_patch,
     changed_git_paths,
     commit_snapshot,
+    copy_ignored_file,
     file_fingerprints,
     forbidden_write_paths,
     git_patch,
@@ -37,9 +40,13 @@ from trio_mcp.workspace import (
     git_root,
     git_run as _git,
     ignored_existing_paths,
+    ignored_file_metadata,
+    is_cache_artifact,
+    matching_ignored_paths,
     outside_write_set,
     parse_file_blocks,
     remove_read_only,
+    remove_legacy_worktree_excludes,
     review_files,
     untracked_paths,
     validate_write_set,
@@ -52,6 +59,7 @@ logger = logging.getLogger(__name__)
 REVIEW_INSTRUCTION = "End your FINAL message with a first line of exactly PASS or REVISE."
 ACCEPTANCE_FAILED = "acceptance_failed"
 EMPTY_RESPONSE_UNVERIFIED = "empty_response_unverified"
+IGNORED_REPORT_LIMIT = 30
 
 
 class RelayOutcome(BaseModel):
@@ -76,7 +84,7 @@ def apply_turn_result(conv: ConversationRecord, turn: TurnResult) -> None:
 
 def _surface_acceptance_failure(conv: ConversationRecord) -> None:
     result = conv.acceptance
-    if result is None or result.exit_code == 0 or conv.error_code == ACCEPTANCE_FAILED:
+    if result is None or result.exit_code == 0 or conv.error_code in {ACCEPTANCE_FAILED, HOST_LIMIT}:
         return
     cmd = result.cmd
     if isinstance(cmd, list):
@@ -107,8 +115,10 @@ def capture_git_diff(
     if base_ref == "HEAD" and _git(work_dir, "rev-parse", "--verify", "HEAD", check=False).returncode:
         # An unborn branch has no HEAD. Compare against Git's empty tree.
         base_ref = _git(work_dir, "hash-object", "-t", "tree", os.devnull).stdout.strip()
-    stat = _git(work_dir, "diff", "--stat", base_ref, "--").stdout
-    diff_parts = [_git(work_dir, "diff", "--no-color", "--no-ext-diff", "--no-textconv", base_ref, "--").stdout]
+    stat = _git(work_dir, "diff", "--stat", base_ref, "--", *CACHE_PATHSPECS).stdout
+    diff_parts = [_git(
+        work_dir, "diff", "--no-color", "--no-ext-diff", "--no-textconv", base_ref, "--", *CACHE_PATHSPECS,
+    ).stdout]
     untracked = sorted(set(untracked_paths(work_dir)) | set(ignored_outputs or []))
     for rel in untracked:
         target = work_dir / rel
@@ -134,7 +144,7 @@ def _create_isolated_worktree(
     branch_name = f"trio/{conv_id}"
     source = git_root(store.repo_root)
     base_sha = _git(source, "rev-parse", "HEAD").stdout.strip()
-    add_worktree_excludes(source)
+    remove_legacy_worktree_excludes(source)
     if snapshot == "working":
         untracked = untracked_paths(source)
         patch = git_patch(source, base_sha)
@@ -157,7 +167,9 @@ def _comparison_base(conv: ConversationRecord) -> str:
 
 def _worktree_changes(cwd: Path, base: str) -> set[str]:
     # A working file can match the base even when its staged version differs.
-    staged = git_paths(cwd, "diff", "--cached", "--name-only", "--no-renames", "--ignore-submodules=none", base, "--")
+    staged = git_paths(
+        cwd, "diff", "--cached", "--name-only", "--no-renames", "--ignore-submodules=none", base, "--", *CACHE_PATHSPECS,
+    )
     return set(staged) | set(changed_git_paths(cwd, base)) | set(changed_git_paths(cwd, base, "HEAD"))
 
 
@@ -221,8 +233,22 @@ def _dispatch_file_fingerprints(conv: ConversationRecord, cwd: Path, *, before_b
         return None
 
 
+def _in_place_retry_state(cwd: Path, conv: ConversationRecord) -> tuple[str, set[str], dict[str, tuple[int, ...]]] | None:
+    # Direct dispatches normally report Git-visible changes. Also check ignored files and
+    # the index before replaying a host-limit failure in the user's checkout.
+    try:
+        head = _git(cwd, "rev-parse", "--verify", "HEAD", check=False).stdout
+        staged = set(git_paths(cwd, "ls-files", "--stage", "--", *CACHE_PATHSPECS))
+        ignored = ignored_file_metadata(cwd) if conv.write_mode == "direct" else {}
+        return head, staged, ignored
+    except (OSError, RuntimeError):
+        logger.debug("Could not verify in-place retry state in %s", cwd, exc_info=True)
+        return None
+
+
 def _finish_dispatch(
     conv: ConversationRecord, turn: TurnResult, cwd: Path, before: dict | None, timeout: int, repo_root: Path,
+    *, retry_state: tuple[str, set[str], dict[str, tuple[int, ...]]] | None = None,
 ) -> None:
     conv.changed_paths = []
     conv.diff_stat = conv.diff_excerpt = ""
@@ -236,7 +262,7 @@ def _finish_dispatch(
     block_diff = ""
     if conv.write_mode == "blocks" and turn.ok and not turn.timed_out:
         try:
-            blocks = parse_file_blocks(turn.response_text)
+            blocks = {rel: data for rel, data in parse_file_blocks(turn.response_text).items() if not is_cache_artifact(rel)}
             if blocks:
                 conv.write_set_violations = forbidden_write_paths(cwd, list(blocks))
                 if conv.write_set_violations:
@@ -266,10 +292,26 @@ def _finish_dispatch(
         after = _dispatch_file_fingerprints(conv, cwd)
         if after is not None:
             observed = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)}
+            head_changed = False
+            verified = True
+            if turn.error_code == HOST_LIMIT:
+                after_retry = _in_place_retry_state(cwd, conv)
+                verified = retry_state is not None and after_retry is not None
+                if retry_state is not None and after_retry is not None:
+                    old_head, old_index, old_ignored = retry_state
+                    new_head, new_index, new_ignored = after_retry
+                    head_changed = old_head != new_head
+                    observed.update(entry.split("\t", 1)[1] for entry in old_index ^ new_index)
+                    observed.update(
+                        path for path in old_ignored.keys() | new_ignored.keys() if old_ignored.get(path) != new_ignored.get(path)
+                    )
             conv.changed_paths = sorted(observed | set(block_paths))
             conv.diff_stat = "\n".join(conv.changed_paths)
             conv.diff_excerpt = _diff_excerpt(block_diff)
-            conv.diff_status = "changed" if conv.changed_paths else "clean"
+            if conv.changed_paths or head_changed:
+                conv.diff_status = "changed"
+            elif verified:
+                conv.diff_status = "clean"
     if conv.diff_status == "unknown":
         conv.warnings.append("Could not determine dispatch diff. Inspect the working directory for changes.")
     conv.write_set_violations = sorted(
@@ -335,9 +377,11 @@ def _execute_turn(
     use_worker_temp = worker or conv.mode == "dispatch"
     timeout = conv.timeout_sec if conv.timeout_sec is not None else _role_timeout(store, conv)
     before = None
+    retry_state = None
     blocks_mode = conv.mode == "dispatch" and conv.write_mode == "blocks"
     if conv.mode == "dispatch" and not conv.worktree_path:
         before = _dispatch_file_fingerprints(conv, cwd, before_blocks=blocks_mode)
+        retry_state = _in_place_retry_state(cwd, conv)
     extra_env = {}
     try:
         if use_worker_temp:
@@ -374,9 +418,15 @@ def _execute_turn(
             timeout_sec=timeout,
             **extra_env,
         )
+        if not turn.timed_out and turn.error_code is None:
+            limit = host_limit_error(conv.harness, turn.response_text)
+            if limit:
+                turn.ok = False
+                turn.error_code = HOST_LIMIT
+                turn.raw_error = limit
         if conv.mode == "dispatch":
             try:
-                _finish_dispatch(conv, turn, cwd, before, timeout, store.repo_root)
+                _finish_dispatch(conv, turn, cwd, before, timeout, store.repo_root, retry_state=retry_state)
             except (OSError, RuntimeError) as exc:
                 turn.ok = False
                 turn.raw_error = "\n".join(filter(None, (turn.raw_error, f"Could not collect dispatch results: {exc}")))
@@ -414,8 +464,13 @@ def _start_conversation(store: TrioStore, conv: ConversationRecord, mode: str) -
             raise RuntimeError(f"Working directory for {conv.conv_id} no longer exists: {cwd}")
         if mode == "reply":
             latest = store.get_conversation(conv.conv_id)
+            if conv.remote_session_id != latest.remote_session_id:
+                raise RuntimeError(f"Conversation {conv.conv_id} changed before the reply could start; check status first.")
             conv.applied_at = latest.applied_at
             conv.applied_patch_hash = latest.applied_patch_hash
+            conv.pending_ignored_paths = latest.pending_ignored_paths
+        if conv.retry_of and conv.mode == "dispatch" and not conv.worktree_path:
+            _check_in_place_retry(store.get_conversation(conv.retry_of))
         store.save_conversation(conv, start_reply=mode == "reply")
 
 
@@ -530,9 +585,9 @@ def _launch_background_job(
 
     env = os.environ.copy()
     # Run the same checkout as the launcher, including when invoked from a worktree.
-    source_root = str(Path(__file__).resolve().parents[1])
     python_path = env.get("PYTHONPATH")
-    env["PYTHONPATH"] = os.pathsep.join((source_root, python_path)) if python_path else source_root
+    env[ORIGINAL_PYTHONPATH] = json.dumps(python_path)
+    env["PYTHONPATH"] = os.pathsep.join((str(SOURCE_ROOT), python_path)) if python_path else str(SOURCE_ROOT)
     popen_kwargs: dict[str, Any] = {
         "cwd": str(store.repo_root),
         "env": env,
@@ -540,7 +595,7 @@ def _launch_background_job(
     }
     if os.name == "nt":
         # A detached launch would cause Windows to ignore the no-window flag.
-        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
     else:
         popen_kwargs["start_new_session"] = True
 
@@ -778,6 +833,14 @@ def _check_worktree_retry(store: TrioStore, original: ConversationRecord, worktr
         raise ValueError(f"Cannot retry {original.conv_id} because its worktree has changes relative to its saved base.")
 
 
+def _check_in_place_retry(original: ConversationRecord) -> None:
+    if original.status != "failed" or original.error_code != HOST_LIMIT or not _has_clean_diff(original):
+        raise ValueError(
+            f"Cannot retry in-place dispatch {original.conv_id} without a host-limit failure and a verified clean diff. "
+            "Inspect the checkout for changes and submit a new dispatch for the remaining work."
+        )
+
+
 def retry_peer(
     store: TrioStore,
     *,
@@ -790,10 +853,7 @@ def retry_peer(
     original = refresh_worker_status(store, store.get_conversation(conv_id))
     empty_done = original.status == "done" and not original.last_response.strip()
     if original.mode == "dispatch" and not original.worktree_path:
-        raise ValueError(
-            f"Cannot retry in-place dispatch {conv_id}. "
-            "Inspect the checkout for changes and submit a new dispatch for the remaining work."
-        )
+        _check_in_place_retry(original)
     if original.status not in {"failed", "timeout"} and not empty_done:
         raise ValueError(f"Conversation {conv_id} must be failed, timed out, or completed without output to retry.")
     fresh_scratch = original.mode == "ask" and original.harness == "agy" and original.clean_context
@@ -1162,13 +1222,18 @@ def get_worktree_diff(store: TrioStore, conv_id: str) -> tuple[ConversationRecor
 
 def apply_worktree(
     store: TrioStore, conv_id: str, *, mode: str = "patch", allow_outside: bool = False,
+    include_ignored: list[str] | None = None, overwrite_ignored: bool = False,
 ) -> dict[str, Any]:
     with store.write_transaction():
-        return _apply_worktree(store, conv_id, mode=mode, allow_outside=allow_outside)
+        return _apply_worktree(
+            store, conv_id, mode=mode, allow_outside=allow_outside,
+            include_ignored=include_ignored, overwrite_ignored=overwrite_ignored,
+        )
 
 
 def _apply_worktree(
     store: TrioStore, conv_id: str, *, mode: str, allow_outside: bool,
+    include_ignored: list[str] | None, overwrite_ignored: bool,
 ) -> dict[str, Any]:
     if mode != "patch":
         raise ValueError("mode must be 'patch'.")
@@ -1187,7 +1252,10 @@ def _apply_worktree(
         raise RuntimeError(f"Host acceptance for {conv_id} has no confirmed completion.")
     warnings = {"warnings": [conv.error]} if conv.error_code == ACCEPTANCE_FAILED and conv.error else {}
     ignored_outputs = ignored_existing_paths(target, conv.block_paths)
-    patch, paths = worker_patch(target, _comparison_base(conv), ignored_outputs=ignored_outputs)
+    selected = matching_ignored_paths(target, validate_write_set(include_ignored) or [])
+    selected_set = set(selected)
+    base = _comparison_base(conv)
+    patch, paths = worker_patch(target, base, ignored_outputs=[path for path in ignored_outputs if path not in selected_set])
     source = git_root(store.repo_root)
     forbidden = sorted(set(forbidden_write_paths(target, paths)) | set(forbidden_write_paths(source, paths)))
     if forbidden:
@@ -1203,6 +1271,10 @@ def _apply_worktree(
             "error_code": "permission_denied", "error": "Worker changed files outside write_set.",
             "write_set_violations": violations, "hint": "Use allow_outside=True to apply these paths.", **warnings,
         }
+    patch_hash = hashlib.sha256(patch).hexdigest()
+    if selected_set.intersection(ignored_outputs):
+        full_patch, _ = worker_patch(target, base, ignored_outputs=ignored_outputs)
+        patch_hash = hashlib.sha256(full_patch).hexdigest()
     try:
         touched = apply_worker_patch(source, patch, paths)
     except (OSError, RuntimeError, ValueError) as exc:
@@ -1210,15 +1282,60 @@ def _apply_worktree(
             "ok": False, "conv_id": conv_id, "mode": mode, "files_touched": [],
             "error_code": "operation_failed", "error": str(exc), "write_set_violations": violations, **warnings,
         }
-    conv.applied_at = utc_now_iso()
-    conv.applied_patch_hash = hashlib.sha256(patch).hexdigest()
+    report = {}
+    if include_ignored is not None:
+        report, copy_violations = _deliver_ignored_files(target, source, conv, selected, allow_outside, overwrite_ignored)
+        violations = sorted(set(violations) | copy_violations)
+    if not conv.pending_ignored_paths:
+        conv.applied_at = utc_now_iso()
+        conv.applied_patch_hash = patch_hash
     store.save_conversation(conv)
+    if conv.pending_ignored_paths:
+        hint = "Preserve the remaining ignored outputs before cleaning up the worktree."
+    else:
+        hint = "Reclaim the worktree with trio_gc (apply=True) or trio_cleanup (force=True)."
+    refused = report.get("refused_total", 0)
     return {
-        "ok": True, "conv_id": conv_id, "mode": mode, "files_touched": touched, "write_set_violations": violations,
+        "ok": not refused, "conv_id": conv_id, "mode": mode, "files_touched": touched,
+        "write_set_violations": violations[:IGNORED_REPORT_LIMIT] if include_ignored is not None else violations,
+        **({"write_set_violations_total": len(violations)}
+           if include_ignored is not None and len(violations) > IGNORED_REPORT_LIMIT else {}),
+        **({"ignored": report} if include_ignored is not None else {}),
+        **({"error_code": "ignored_files_refused", "error": f"Refused to copy {refused} ignored file(s)."} if refused else {}),
         "applied_at": conv.applied_at,
-        "hint": "Reclaim the worktree with trio_gc (apply=True) or trio_cleanup (force=True).",
+        "hint": hint,
         **warnings,
     }
+
+
+def _deliver_ignored_files(
+    target: Path, source: Path, conv: ConversationRecord, paths: list[str], allow_outside: bool, overwrite: bool,
+) -> tuple[dict, set[str]]:
+    forbidden = set(forbidden_write_paths(target, paths)) | set(forbidden_write_paths(source, paths))
+    outside = set(outside_write_set(target, paths, conv.write_set)) - forbidden
+    results = {"refused": [], "copied": [], "skipped_identical": []}
+    pending = set(conv.pending_ignored_paths)
+    for path in paths:
+        try:
+            if path in forbidden:
+                raise ValueError("Path is reserved or unsafe.")
+            if path in outside and not allow_outside:
+                raise ValueError("Path is outside write_set. Use allow_outside=True to copy it.")
+            copied = copy_ignored_file(target, source, path, overwrite=overwrite)
+        except (OSError, RuntimeError, ValueError) as exc:
+            results["refused"].append({"path": path, "reason": str(exc)})
+            pending.add(path)
+        else:
+            results["copied" if copied else "skipped_identical"].append(path)
+            pending.discard(path)
+    conv.pending_ignored_paths = sorted(pending)
+    remaining = IGNORED_REPORT_LIMIT
+    report = {}
+    for name, items in results.items():
+        report[name] = items[:remaining]
+        report[f"{name}_total"] = len(items)
+        remaining -= len(report[name])
+    return report, outside
 
 
 def worktree_unapplied_changes(
@@ -1227,13 +1344,10 @@ def worktree_unapplied_changes(
     dirty_files: list[str] = []
     refs: list[str] = []
     if wt_path and wt_path.is_dir():
-        entries = iter(_git(wt_path, "status", "--porcelain", "-z", "--untracked-files=all").stdout.split("\0"))
-        for entry in entries:
-            if entry:
-                dirty_files.append(entry[3:])
-                if "R" in entry[:2] or "C" in entry[:2]:
-                    next(entries, None)  # The following path is the rename/copy source.
+        entries = git_paths(wt_path, "status", "--porcelain", "--no-renames", "--untracked-files=all", "--", *CACHE_PATHSPECS)
+        dirty_files.extend(entry[3:] for entry in entries)
         dirty_files.extend(ignored_existing_paths(wt_path, conv.block_paths))
+        dirty_files.extend(path for path in conv.pending_ignored_paths if (wt_path / path).exists() and path not in dirty_files)
         refs.append(_git(wt_path, "rev-parse", "HEAD").stdout.strip())
     if branch_ref:
         refs.append(branch_ref)
@@ -1242,7 +1356,9 @@ def worktree_unapplied_changes(
     base_ref = _comparison_base(conv)
     main_head = _git(store.repo_root, "rev-parse", "--verify", "HEAD", check=False).stdout.strip()
     not_refs = [ref for ref in (base_ref, main_head) if ref]
-    ahead_commits = int(_git(store.repo_root, "rev-list", "--count", *refs, "--not", *not_refs).stdout)
+    ahead_commits = int(_git(
+        store.repo_root, "rev-list", "--count", "--full-history", *refs, "--not", *not_refs, "--", *CACHE_PATHSPECS,
+    ).stdout)
     return dirty_files, ahead_commits
 
 
@@ -1293,6 +1409,10 @@ def _cleanup_worktree(
         if registered:
             args = ["--force"] if force else []
             proc = _git(store.repo_root, "worktree", "remove", *args, str(wt_path), check=False)
+            if proc.returncode and not force and wt_path.is_dir():
+                entries = git_paths(wt_path, "status", "--porcelain", "--no-renames", "--untracked-files=all")
+                if entries and all(is_cache_artifact(entry[3:]) for entry in entries):
+                    proc = _git(store.repo_root, "worktree", "remove", "--force", str(wt_path), check=False)
             if proc.returncode:
                 notes.append(proc.stderr.strip() or proc.stdout.strip())
             removed_worktree = proc.returncode == 0

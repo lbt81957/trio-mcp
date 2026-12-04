@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import sqlite3
 import stat
@@ -13,11 +14,15 @@ from pathlib import Path
 
 from trio_mcp.relay import _comparison_base, cleanup_worktree, worktree_unapplied_changes
 from trio_mcp.store import IN_PROGRESS, ConversationRecord, TrioStore
-from trio_mcp.workspace import _is_link, git_patch, git_run, ignored_existing_paths, remove_read_only, worker_patch
+from trio_mcp.workspace import (
+    _is_link, git_patch, git_run, ignored_existing_paths, remove_legacy_worktree_excludes, remove_read_only, worker_patch,
+)
 
 
 ITEM_LIMIT = 30
 CATEGORIES = ("worktrees", "unapplied_changes", "tmp", "logs", "responses", "scratch_ctx", "database")
+CODEX_ROLLOUT = re.compile(r"rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(.+)\.jsonl")
+AGY_SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
 
 
 def _disk_bytes(path: Path) -> int:
@@ -91,9 +96,53 @@ def _matches_applied_patch(
     return hashlib.sha256(patch).hexdigest() == conv.applied_patch_hash
 
 
+def _session_files(root: Path, *, max_depth: int | None = None):
+    if _is_link(root) or root.resolve() != root:
+        return
+    for directory, dirs, files in os.walk(root):
+        parent = Path(directory)
+        dirs[:] = sorted(name for name in dirs if not _is_link(parent / name))
+        if max_depth is not None and len(parent.relative_to(root).parts) >= max_depth:
+            dirs.clear()
+        for name in sorted(files):
+            path = parent / name
+            if not _is_link(path) and path.is_file():
+                yield path
+
+
+def _external_sessions(eligible: set[tuple[str, str]]):
+    home = Path.home().resolve()
+    if any(harness == "codex" for harness, _ in eligible):
+        for path in _session_files(home / ".codex" / "sessions"):
+            match = CODEX_ROLLOUT.fullmatch(path.name)
+            if match and (key := ("codex", match[1])) in eligible:
+                yield key, path, True
+    if any(harness == "claude" for harness, _ in eligible):
+        projects = home / ".claude" / "projects"
+        for path in _session_files(projects, max_depth=1):
+            if path.parent != projects and path.suffix == ".jsonl" and (key := ("claude", path.stem)) in eligible:
+                yield key, path, True
+    for key in sorted(eligible):
+        harness, session_id = key
+        if harness != "agy" or not AGY_SESSION_ID.fullmatch(session_id):
+            continue
+        # agy's CLI stores the conversation DB and per-session artifacts separately from the IDE.
+        root = home / ".gemini" / "antigravity-cli"
+        path = root / "conversations" / f"{session_id}.db"
+        if _is_link(path) or path.resolve() != path or not path.is_file():
+            continue
+        # SQLite sidecars can still be in use by the harness. Leave them and their DB together.
+        if any(path.with_name(path.name + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
+            yield key, None, False
+            continue
+        for artifact in _session_files(root / "brain" / session_id):
+            yield key, artifact, False
+        yield key, path, True
+
+
 def collect_garbage(
     repo: Path, *, older_than_days: int = 7, apply: bool = False, include_unapplied: bool = False,
-    prune_db: bool = False,
+    prune_db: bool = False, external: bool = False,
 ) -> dict:
     if older_than_days < 0:
         raise ValueError("older_than_days must be nonnegative.")
@@ -107,7 +156,7 @@ def collect_garbage(
         git_run(store.repo_root, "rev-parse", "--git-dir")
         before = _disk_bytes(store.db_path) if prune_db else 0
         with store.write_transaction():
-            categories, errors = _collect(store, older_than_days, include_unapplied, prune_db)
+            categories, errors = _collect(store, older_than_days, include_unapplied, prune_db, external)
         if prune_db:
             try:
                 store.vacuum()
@@ -115,7 +164,7 @@ def collect_garbage(
             except sqlite3.Error as exc:
                 errors.append(f"Could not vacuum state.db: {exc}")
     else:
-        categories, errors = _collect(store, older_than_days, include_unapplied, prune_db)
+        categories, errors = _collect(store, older_than_days, include_unapplied, prune_db, external)
 
     included = [stats for name, stats in categories.items() if name != "unapplied_changes" or include_unapplied]
     return {
@@ -129,15 +178,22 @@ def collect_garbage(
 
 
 def _collect(
-    store: TrioStore, older_than_days: int, include_unapplied: bool, prune_db: bool,
+    store: TrioStore, older_than_days: int, include_unapplied: bool, prune_db: bool, external: bool,
 ) -> tuple[dict, list[str]]:
     dry_run = store.read_only
     categories = {name: {"count": 0, "bytes": 0} for name in CATEGORIES}
+    if external:
+        categories["external_sessions"] = {"count": 0, "bytes": 0, "busy_agy_sessions": 0}
     if dry_run:
         for stats in categories.values():
             stats.update(items=[], omitted=0)
     errors = []
     remaining = set()
+    if not dry_run:
+        try:
+            remove_legacy_worktree_excludes(store.repo_root)
+        except (OSError, RuntimeError) as exc:
+            errors.append(f"Could not remove legacy cache rules from info/exclude: {exc}")
 
     def record(category: str, name: str, size: int) -> None:
         stats = categories[category]
@@ -180,9 +236,12 @@ def _collect(
             errors.append(f"Unexpected recorded worker path or branch: {path}")
             continue
         blocks = sorted({block for conv in group for block in conv.block_paths})
+        pending = sorted({item for conv in group for item in conv.pending_ignored_paths if (path / item).exists()})
         branch_ref = f"refs/heads/{branch}" if branch in existing_branches else None
         try:
-            applied = next((conv for conv in group if _matches_applied_patch(store, conv, path, branch_ref, blocks)), None)
+            applied = None if pending else next((
+                conv for conv in group if _matches_applied_patch(store, conv, path, branch_ref, blocks)
+            ), None)
             if applied is None and not ids <= old:
                 continue
             conv = next((conv for conv in group if conv.worktree_path and conv.branch_name), applied or group[0])
@@ -191,7 +250,7 @@ def _collect(
                 dirty_files, ahead = worktree_unapplied_changes(
                     store, conv.model_copy(update={"block_paths": blocks}), path, branch_ref,
                 )
-                dirty = bool(dirty_files or ahead)
+                dirty = bool(dirty_files or ahead or pending)
             category = "unapplied_changes" if dirty else "worktrees"
             name = path.relative_to(store.repo_root).as_posix() if path.exists() or path in registered else branch
             size = _disk_bytes(path)
@@ -250,6 +309,39 @@ def _collect(
             git_run(store.repo_root, "worktree", "prune", "--expire", "now")
         except RuntimeError as exc:
             errors.append(str(exc))
+
+    if external:
+        owners = defaultdict(set)
+        for conv in conversations:
+            if conv.remote_session_id:
+                owners[(conv.harness, conv.remote_session_id)].add(conv.conv_id)
+        eligible = {key for key, ids in owners.items() if ids <= old}
+        removed, failed = set(), set()
+        for key, path, primary in _external_sessions(eligible):
+            if path is None:
+                categories["external_sessions"]["busy_agy_sessions"] += 1
+                remaining.update(owners[key])
+                continue
+            try:
+                if key in failed and key[0] == "agy" and primary:
+                    continue
+                if _is_link(path) or path.resolve() != path:
+                    raise OSError("Session path changed during collection.")
+                size = path.stat().st_size
+                if not dry_run:
+                    path.unlink()
+                    if primary:
+                        removed.add(key)
+                record("external_sessions", str(path), size)
+            except OSError as exc:
+                failed.add(key)
+                remaining.update(owners[key])
+                errors.append(f"{path}: {exc}")
+        for key in removed - failed:
+            for conv_id in owners[key]:
+                conv = store.get_conversation(conv_id)
+                conv.remote_session_id = None
+                store.save_conversation(conv)
 
     if prune_db:
         expired = sorted(old - remaining)
