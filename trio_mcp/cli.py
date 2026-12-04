@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -21,6 +22,7 @@ from trio_mcp.adapters import AgyAdapter, ClaudeAdapter, CodexAdapter
 from trio_mcp.adapters.process import resolve_cli_command
 from trio_mcp.config import load_roles
 from trio_mcp.relay import (
+    ACCEPTANCE_FAILED,
     apply_worktree,
     ask_peer,
     cleanup_worktree,
@@ -29,8 +31,9 @@ from trio_mcp.relay import (
     refresh_worker_status,
     reply_peer,
     review_diff,
+    wait_for_conversation,
 )
-from trio_mcp.store import TrioStore
+from trio_mcp.store import IN_PROGRESS, TrioStore
 from trio_mcp.workspace import git_environment
 
 app = typer.Typer(
@@ -174,19 +177,24 @@ def reply(
     """Continue a lossless multi-turn ask or dispatch conversation."""
     store = TrioStore(repo)
     out = reply_peer(store, conv_id=conv_id, message=message, effort=effort, model=model)
-    if json_out:
-        typer.echo(out.model_dump_json(indent=2))
-        raise typer.Exit(0 if (out.turn and out.turn.ok) else 1)
-
     c = out.conversation
     t = out.turn
+    acceptance_failed = c.error_code == ACCEPTANCE_FAILED
+    if json_out:
+        typer.echo(out.model_dump_json(indent=2))
+        raise typer.Exit(0 if t and t.ok and not acceptance_failed else 1)
+
     console.print(f"[bold]conv_id:[/bold] {c.conv_id} (turn {c.turn_count}, harness={c.harness})")
+    if acceptance_failed and c.error:
+        console.print(f"[yellow]{escape(c.error)}[/yellow]")
     if t and t.ok:
         console.print(escape(t.response_text))
         if out.diff_stat:
             console.print(f"\n[bold]Worktree diff stat:[/bold]\n{escape(out.diff_stat)}")
     else:
         console.print(f"[red]Error:[/red] {escape((t.raw_error if t else c.error) or 'unknown error')}")
+        raise typer.Exit(1)
+    if acceptance_failed:
         raise typer.Exit(1)
 
 
@@ -232,12 +240,12 @@ def dispatch(
         accept_cmd=accept_cmd,
         extra_read_dirs=extra_read_dir,
     )
+    c = out.conversation
+    ok = c.status in IN_PROGRESS or (c.status == "done" and c.error_code != ACCEPTANCE_FAILED)
     if json_out:
         typer.echo(out.model_dump_json(indent=2))
-        ok = out.conversation.status in {"queued", "running", "done"}
         raise typer.Exit(0 if ok else 1)
 
-    c = out.conversation
     console.print(
         f"[bold]conv_id:[/bold] {c.conv_id}  [bold]harness:[/bold] {c.harness}  "
         f"[bold]status:[/bold] {c.status}  [bold]worktree:[/bold] {escape(c.worktree_path or '-')}"
@@ -245,7 +253,7 @@ def dispatch(
     for warning in c.warnings:
         console.print(f"[yellow]{escape(warning)}[/yellow]")
     if bg:
-        if c.status in {"failed", "timeout"}:
+        if not ok:
             console.print(f"[red]Error:[/red] {escape(c.error or 'unknown error')}")
             raise typer.Exit(1)
         console.print(f"Spawned background worker (pid={c.pid}). Inspect with: trio status {c.conv_id} --repo {repo}")
@@ -257,6 +265,8 @@ def dispatch(
             console.print(f"\n[bold]Worktree diff stat:[/bold]\n{escape(out.diff_stat)}")
     else:
         console.print(f"[red]Error:[/red] {escape((t.raw_error if t else c.error) or 'unknown error')}")
+        raise typer.Exit(1)
+    if not ok:
         raise typer.Exit(1)
 
 
@@ -329,6 +339,52 @@ def status(
             escape(c.last_summary[:80]),
         )
     console.print(table)
+
+
+@app.command()
+def wait(
+    conv_id: str = typer.Argument(..., help="Conversation or worker ID to wait for."),
+    repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
+    timeout: float = typer.Option(3600, "--timeout", min=0, help="Maximum seconds to wait."),
+    interval: float = typer.Option(3, "--interval", help="Seconds between status checks."),
+    json_out: bool = typer.Option(False, "--json", help="Print the full status as JSON."),
+) -> None:
+    """Wait for a conversation to finish and exit with its outcome."""
+    if not math.isfinite(timeout):
+        raise typer.BadParameter("Must be finite.", param_hint="--timeout")
+    if not math.isfinite(interval) or interval <= 0:
+        raise typer.BadParameter("Must be finite and greater than zero.", param_hint="--interval")
+    store = TrioStore(repo, read_only=True)
+    try:
+        if not store.repo_root.is_dir():
+            raise KeyError(f"Unknown repository: {store.repo_root}")
+        conv = wait_for_conversation(store, conv_id, timeout, interval=interval)
+    except KeyError as exc:
+        error = str(exc.args[0])
+        if json_out:
+            typer.echo(json.dumps({"ok": False, "error_code": "not_found", "error": error}, indent=2))
+        else:
+            typer.echo(error, err=True)
+        raise typer.Exit(3) from exc
+
+    response_path = str(store.response_path(conv.conv_id))
+    if json_out:
+        typer.echo(json.dumps({**conv.model_dump(), "response_path": response_path}, ensure_ascii=False, indent=2))
+    else:
+        acceptance_exit = conv.acceptance.exit_code if conv.acceptance else "-"
+        summary = "\n".join(conv.last_summary.splitlines()[:15])
+        typer.echo(
+            f"conv_id: {conv.conv_id}  harness: {conv.harness}  status: {conv.status}\n"
+            f"error_code: {conv.error_code or '-'}\nerror: {conv.error or '-'}\n"
+            f"acceptance exit code: {acceptance_exit}\n"
+            f"diff_stat:\n{conv.diff_stat or '-'}\nlast_summary:\n{summary or '-'}\n"
+            f"response_path: {response_path}"
+        )
+    if conv.status in IN_PROGRESS:
+        typer.echo(f"Wait timed out after {timeout:g} seconds.", err=True)
+        raise typer.Exit(2)
+    if conv.status != "done" or conv.error_code == ACCEPTANCE_FAILED:
+        raise typer.Exit(1)
 
 
 @app.command()

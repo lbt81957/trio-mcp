@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import shlex
+import sys
 from functools import wraps
 from pathlib import Path
 from typing import Literal, Optional
@@ -11,6 +13,7 @@ from mcp.server.mcpserver import MCPServer
 
 from trio_mcp.config import bool_default, load_roles, repo_settings, setting_section
 from trio_mcp.relay import (
+    ACCEPTANCE_FAILED,
     apply_worktree,
     ask_peer,
     cleanup_worktree,
@@ -27,6 +30,7 @@ from trio_mcp.store import IN_PROGRESS, TrioStore
 mcp = MCPServer("trio-mcp")
 Role = Literal["strategist", "architect", "reviewer", "coder"]
 Harness = Literal["claude", "codex", "agy"]
+MAX_STATUS_WAIT_SEC = 110
 
 _HARNESS_WEB = {
     "agy": {"web": True, "web_detail": "Built-in search and URL reads, subject to Antigravity permissions."},
@@ -75,12 +79,22 @@ def _execution_fields(out) -> dict:
     return {
         "status": conv.status,
         "resumable": conv.resumable,
-        "ok": conv.status in IN_PROGRESS or conv.status == "done",
+        "ok": conv.status in IN_PROGRESS or (conv.status == "done" and conv.error_code != ACCEPTANCE_FAILED),
         "response": conv.last_response if conv.status not in IN_PROGRESS else "",
         "error": conv.error,
         "error_code": conv.error_code,
         **({"diff_status": conv.diff_status, "warnings": conv.warnings} if conv.mode == "dispatch" else {}),
     }
+
+
+def _wait_command(store: TrioStore, conv_id: str) -> str:
+    # Use the server's own checkout even when the interpreter has an editable install elsewhere.
+    source_root = Path(__file__).resolve().parents[1].as_posix()
+    command = shlex.join([
+        Path(sys.executable).absolute().as_posix(), "-P", "-m", "trio_mcp.cli",
+        "wait", conv_id, "--repo", store.repo_root.as_posix(),
+    ])
+    return f"PYTHONPATH={shlex.quote(source_root)} {command}"
 
 
 @mcp.tool()
@@ -155,7 +169,7 @@ def trio_reply(
 ) -> str:
     """Continue an existing peer session by conv_id.
 
-    Set background=True to return immediately and check trio_status for the response.
+    Set background=True and run the returned wait_cmd in a background shell to receive the result.
     Pass the same absolute repo_path used to start the session.
     """
     store = _get_store(repo_path)
@@ -168,7 +182,7 @@ def trio_reply(
             "harness": out.conversation.harness,
             "turn_count": out.conversation.turn_count,
             **_execution_fields(out),
-            **({"pid": out.conversation.pid} if background else {}),
+            **({"pid": out.conversation.pid, "wait_cmd": _wait_command(store, conv_id)} if background else {}),
             "diff_stat": out.diff_stat,
             "diff_excerpt": out.diff_excerpt,
         },
@@ -198,12 +212,13 @@ def trio_dispatch(
     """Delegate coding and testing to a worker in an isolated Git worktree.
 
     Default role="coder" routes to Codex (`codex` in a `workspace-write` sandbox on branch
-    `trio/<id>`). Returns a conv_id and worktree path once launched; poll trio_status with that
-    conv_id. Set background=False only for short tasks that fit your host's tool timeout.
+    `trio/<id>`). Run the returned wait_cmd in a background shell to receive the result.
+    Set background=False only for short tasks that fit your host's tool timeout.
     snapshot="working" includes tracked edits and reports untracked files skipped over budget.
     write_set lists preferred repo-relative globs. write_mode="blocks" runs the harness read-only
     and applies file blocks, with warnings for scope violations. accept_cmd is an argument list
     or shell-quoted string run directly on the host in the worker's directory.
+    Host acceptance failures report acceptance_failed while preserving the worker status.
     Windows permits direct writes for Claude and Antigravity with a warning by default.
     Set allow_unsandboxed_write=False to opt out.
     For direct Claude dispatch, extra_read_dirs grants scoped file-tool reads from absolute local directories.
@@ -236,6 +251,7 @@ def trio_dispatch(
             "branch_name": out.conversation.branch_name,
             "snapshot_skipped_paths": out.conversation.snapshot_skipped_paths,
             **_execution_fields(out),
+            **({"wait_cmd": _wait_command(store, out.conversation.conv_id)} if background else {}),
             "diff_stat": out.diff_stat,
             "diff_excerpt": out.diff_excerpt,
         },
@@ -338,6 +354,7 @@ def trio_status(
 
     With conv_id, wait_sec defaults to 0 and is capped at 110 seconds per call.
     If the worker is still running, call again with the same conv_id.
+    Host acceptance failures appear as acceptance_failed with an error, warning, and summary prefix.
     Use tail_lines for recent log lines or diagnostics from an empty response.
     Use full=True for the entire response and include_diff=True for stored diff details.
     response_path is the expected Markdown location. Use full=True to read the saved response from state.
@@ -352,7 +369,7 @@ def trio_status(
             if full is None:
                 full = bool_default("full", settings.get("full", False))
         conv = (
-            wait_for_conversation(store, conv_id, wait_sec)
+            wait_for_conversation(store, conv_id, min(wait_sec, MAX_STATUS_WAIT_SEC))
             if wait_sec > 0
             else refresh_worker_status(store, store.get_conversation(conv_id))
         )
@@ -374,7 +391,8 @@ def trio_status(
             row["error_code"] = conv.error_code
         if conv.warnings:
             row["warnings"] = conv.warnings
-        row["last_summary"] = (conv.last_response or conv.last_summary)[:200]
+        summary = conv.last_summary if conv.error_code == ACCEPTANCE_FAILED else conv.last_response or conv.last_summary
+        row["last_summary"] = summary[:200]
         convs.append(row)
     return json.dumps({"conversations": convs}, ensure_ascii=False, indent=2)
 

@@ -17,13 +17,14 @@ from unittest.mock import patch
 import pytest
 from typer.testing import CliRunner
 
-from trio_mcp import cli, relay, worker, workspace
+from trio_mcp import acceptance, cli, relay, worker, workspace
+from trio_mcp._subprocess import CREATE_NO_WINDOW
 from trio_mcp.adapters import agy, claude, codex
 from trio_mcp.adapters.base import AdapterHealth, TurnResult
 from trio_mcp.adapters.process import ProcessResult, build_clean_env, resolve_cli_command, run_cli_subprocess
 from trio_mcp.config import load_roles, resolve_target
 from trio_mcp.mcp_server import mcp
-from trio_mcp.store import ConversationRecord, TrioStore, utc_now_iso
+from trio_mcp.store import AcceptanceResult, ConversationRecord, TrioStore, utc_now_iso
 
 
 class FakeAdapter:
@@ -1084,10 +1085,99 @@ def test_status_projects_orphan_without_writing_state_or_logs(store, monkeypatch
     docs = {"repo_path": str(store.repo_root)}
     detail = mcp_call("trio_status", conv_id=conv.conv_id, wait_sec=1, **docs)
     listing = mcp_call("trio_status", **docs)
+    waited = CliRunner().invoke(cli.app, ["wait", conv.conv_id, "--repo", docs["repo_path"]])
+    assert waited.exit_code == 1 and "orphaned" in waited.stdout
     assert detail["status"] == listing["conversations"][0]["status"] == "failed"
     assert "orphaned" in detail["error"]
     assert {entry: entry.read_bytes() for entry in store.trio_dir.rglob("*") if entry.is_file()} == before
     assert store.get_conversation(conv.conv_id).status == "running"
+
+
+@pytest.mark.parametrize("status,acceptance_exit,exit_code", [
+    ("done", None, 0), ("done", 0, 0), ("done", 2, 1), ("failed", None, 1),
+    ("timeout", None, 1), ("running", None, 2),
+])
+def test_cli_wait_reports_outcome(store, monkeypatch, status, acceptance_exit, exit_code):
+    conv = save_running(store, "wrk_wait")
+    conv.status = status
+    conv.diff_stat = "tracked.txt | 2 +-"
+    conv.last_summary = "\n".join(f"summary line {i}" for i in range(20))
+    conv.last_response = "worker's full reply"
+    if acceptance_exit is not None:
+        # Also exercise old state that only stored the nested acceptance result.
+        conv.acceptance = AcceptanceResult(cmd="python -m pytest", exit_code=acceptance_exit, tail="test output")
+    store.save_conversation(conv)
+    monkeypatch.chdir(store.repo_root)
+
+    args = ["wait", conv.conv_id, "--timeout", "0"]
+    result = CliRunner().invoke(cli.app, args)
+    assert result.exit_code == exit_code, result.output
+    assert f"conv_id: {conv.conv_id}  harness: codex  status: {status}" in result.stdout
+    assert ("error_code: acceptance_failed" in result.stdout) == (acceptance_exit == 2)
+    assert f"acceptance exit code: {acceptance_exit if acceptance_exit is not None else '-'}" in result.stdout
+    assert conv.diff_stat in result.stdout and str(store.response_path(conv.conv_id)) in result.stdout
+    assert "summary line 14\n" in result.stdout and "summary line 15" not in result.stdout
+
+    result = CliRunner().invoke(cli.app, [*args, "--json"])
+    assert result.exit_code == exit_code, result.output
+    data = json.loads(result.stdout)
+    assert data["last_response"] == conv.last_response and "summary line 19" in data["last_summary"]
+    assert data["response_path"] == str(store.response_path(conv.conv_id))
+    assert store.get_conversation(conv.conv_id).status == status
+
+
+def test_cli_wait_unknown_id_or_repo(store):
+    for repo in (store.repo_root, store.repo_root / "missing"):
+        result = CliRunner().invoke(cli.app, ["wait", "wrk_missing", "--repo", str(repo), "--json"])
+        assert result.exit_code == 3
+        assert json.loads(result.stdout)["error_code"] == "not_found"
+    assert not store.trio_dir.exists()
+
+
+def test_cli_wait_polls_for_new_state(store, monkeypatch):
+    conv = save_running(store, "wrk_wait")
+    intervals = []
+
+    def sleep(seconds):
+        intervals.append(seconds)
+        if len(intervals) == 2:
+            conv.status = "done"
+            store.save_conversation(conv)
+
+    monkeypatch.setattr(relay, "time", SimpleNamespace(monotonic=lambda: sum(intervals), sleep=sleep))
+    result = CliRunner().invoke(cli.app, ["wait", conv.conv_id, "--repo", str(store.repo_root), "--interval", "2"])
+    assert result.exit_code == 0
+    assert intervals == [2, 2]
+
+
+def test_mcp_background_dispatch_and_reply_return_runnable_wait_command(tmp_path, detached_worker):
+    repo = tmp_path / "repo with spaces"
+    repo.mkdir()
+    git(repo, "init")
+    store = TrioStore(repo)
+    args = {"repo_path": str(repo), "background": True}
+    launched = mcp_call("trio_dispatch", prompt="Build", worktree=False, **args)
+    assert launched["ok"] and launched["status"] == "queued"
+
+    def run_and_wait(launch):
+        conv_id = launch["conv_id"]
+        assert worker.run_background_job(repo, conv_id, detached_worker[conv_id], FakeAdapter()) == 0
+        assignment, *command = shlex.split(launch["wait_cmd"])
+        name, source = assignment.split("=", 1)
+        assert name == "PYTHONPATH" and Path(source).is_absolute()
+        assert Path(command[0]) == Path(sys.executable).absolute()
+        assert command[1:] == ["-P", "-m", "trio_mcp.cli", "wait", conv_id, "--repo", repo.as_posix()]
+        completed = subprocess.run(
+            [*command, "--json"], cwd=tmp_path, env={**os.environ, name: source},
+            capture_output=True, text=True, encoding="utf-8", check=False, creationflags=CREATE_NO_WINDOW,
+        )
+        assert completed.returncode == 0, completed.stderr
+        assert json.loads(completed.stdout)["status"] == "done"
+
+    run_and_wait(launched)
+    replied = mcp_call("trio_reply", conv_id=launched["conv_id"], message="Continue", **args)
+    assert replied["wait_cmd"] == launched["wait_cmd"]
+    run_and_wait(replied)
 
 
 def test_status_reads_checkpointed_legacy_wal_without_creating_sidecars(store):
@@ -1819,12 +1909,87 @@ def test_host_acceptance_uses_worker_directory_and_captures_tail(store, tmp_path
     status = mcp_call("trio_status", conv_id=conv.conv_id, repo_path=str(store.repo_root))
     acceptance = status["acceptance"]
     assert acceptance["cmd"] == cmd and acceptance["exit_code"] == 7
+    assert status["status"] == "done" and status["error_code"] == "acceptance_failed"
     lines = acceptance["tail"].splitlines()
     assert len(lines) == 50 and lines[0] == "row 11" and lines[-1] == conv.cwd
     overridden = relay.dispatch_peer(
         store, prompt="Skip configured command", accept_cmd=" ", adapter_override=FakeAdapter(),
     ).conversation
     assert overridden.acceptance is None
+
+
+def test_acceptance_failure_surfaces_and_clears_after_passing_reply(store, detached_worker, monkeypatch):
+    cmd = shlex.join([
+        sys.executable, "-c", "import pathlib, sys; sys.exit(0 if pathlib.Path('passed').is_file() else 2)",
+    ])
+    adapter = FakeAdapter(response="147 tests passed.", edit=commit_edit)
+    monkeypatch.setattr(relay, "get_adapter", lambda harness: adapter)
+    repo = {"repo_path": str(store.repo_root)}
+    result = mcp_call("trio_dispatch", **repo, prompt="Edit", accept_cmd=cmd, background=False)
+    args = {**repo, "conv_id": result["conv_id"]}
+    warning = f"Host acceptance failed (exit 2): {cmd}"
+    prefix = "ACCEPTANCE FAILED (exit 2). "
+    assert (result["ok"], result["status"], result["error_code"], result["error"]) == (
+        False, "done", "acceptance_failed", warning,
+    )
+    assert result["warnings"] == [warning]
+    status = mcp_call("trio_status", **args)
+    assert status["last_summary"] == prefix + adapter.response
+    assert status["last_response"] == adapter.response and status["resumable"]
+    listing = mcp_call("trio_status", **repo)["conversations"]
+    assert listing[0]["last_summary"] == prefix + adapter.response
+    assert mcp_call("trio_retry", **args)["error_code"] == "invalid_argument"
+    applied = mcp_call("trio_apply", **args)
+    assert applied["ok"] and applied["warnings"] == [warning] and applied["files_touched"] == ["tracked.txt"]
+
+    queued = mcp_call("trio_reply", **args, message="Fix acceptance", background=True)
+    assert queued["ok"] and queued["status"] == "queued"
+    pending = mcp_call("trio_status", **args)
+    assert pending["error"] is pending["error_code"] is pending["acceptance"] is None
+    assert pending["warnings"] == [] and not pending["last_summary"].startswith(prefix)
+    fixed = FakeAdapter(response="Fixed acceptance.", edit=lambda cwd: (cwd / "passed").touch())
+    conv_id = args["conv_id"]
+    assert worker.run_background_job(store.repo_root, conv_id, detached_worker[conv_id], fixed) == 0
+    final = mcp_call("trio_status", **args)
+    assert final["status"] == "done" and final["acceptance"]["exit_code"] == 0
+    assert final["error"] is final["error_code"] is None
+    assert final["warnings"] == [] and final["last_summary"] == fixed.response
+
+
+@pytest.mark.parametrize("venv_name", [".venv", "venv"])
+def test_acceptance_prepends_original_repo_venv(store, tmp_path, monkeypatch, venv_name):
+    scripts_name, exe_suffix = ("Scripts", ".exe") if os.name == "nt" else ("bin", "")
+    venv = store.repo_root / venv_name
+    scripts = venv / scripts_name
+    scripts.mkdir(parents=True)
+    interpreter = scripts / f"python{exe_suffix}"
+    if os.name == "nt":
+        interpreter.touch()
+    else:
+        base_python = tmp_path / "base-python"
+        base_python.touch(mode=0o755)
+        interpreter.symlink_to(base_python)
+    pytest_exe = scripts / f"pytest{exe_suffix}"
+    pytest_exe.touch(mode=0o755)
+    monkeypatch.setenv("PATH", os.pathsep.join(("", ".", os.environ["PATH"])))
+    monkeypatch.setenv("VIRTUAL_ENV", str(tmp_path / "other-venv"))
+
+    def run(argv, cwd, env, output, timeout):
+        assert cwd != store.repo_root and not (cwd / venv_name).exists()
+        assert Path(argv[0]) == interpreter and argv[1:] == ["-m", "pytest"]
+        assert env["VIRTUAL_ENV"] == str(venv)
+        path_entries = env["PATH"].split(os.pathsep)
+        assert Path(path_entries[0]) == scripts and all(Path(entry).is_absolute() for entry in path_entries)
+        assert env["NoDefaultCurrentDirectoryInExePath"] == "1"
+        pytest_argv, _ = acceptance._host_command(["pytest"], cwd, store.repo_root)
+        assert Path(pytest_argv[0]) == pytest_exe
+        return 0
+
+    monkeypatch.setattr(acceptance, "_run_windows" if os.name == "nt" else "_run_posix", run)
+    conv = relay.dispatch_peer(
+        store, prompt="Test", accept_cmd=["python", "-m", "pytest"], adapter_override=FakeAdapter(),
+    ).conversation
+    assert conv.acceptance is not None and conv.acceptance.exit_code == 0
 
 
 def test_acceptance_excludes_worker_executables_and_cleans_environment(store, monkeypatch):
@@ -2098,12 +2263,15 @@ def test_acceptance_timeout_stops_descendants_before_publishing_completion(store
     assert not run.is_alive()
     finished = store.get_conversation(conv.conv_id)
     assert finished.status == "done" and finished.acceptance.exit_code == 124
+    assert finished.error_code == "acceptance_failed" and finished.last_summary.startswith("ACCEPTANCE FAILED (exit 124). ")
+    assert finished.error in finished.warnings
     assert "timed out" in finished.acceptance.tail
     last = beat.read_bytes()
     time.sleep(0.2)
     assert beat.read_bytes() == last
     after = mcp_call("trio_apply", repo_path=str(store.repo_root), conv_id=conv.conv_id)
     assert after["ok"] and after["files_touched"] == ["heartbeat"]
+    assert after["warnings"] == [finished.error]
 
 
 def test_unconfirmed_acceptance_stops_patch_delivery(store, monkeypatch):

@@ -83,7 +83,9 @@ trio setup-mcp --target all --apply    # 也可以指定 --target claude | codex
 - 派发重试要求保存的 diff 已确认无改动，且当前 worktree 相对保存的基线仍然干净。核查包含 Git 索引和未被忽略的未跟踪文件。原地派发需手动检查工作区，再为剩余工作发起新任务。
 - `snapshot="working"` 带入已跟踪的改动和未被忽略的新文件。未跟踪文件默认预算为 200 MB，跳过的文件列在 `snapshot_skipped_paths`，diff 从快照提交开始算。用 `[dispatch] snapshot_max_mb` 或 `TRIO_SNAPSHOT_MAX_MB` 修改预算。
 - `write_set` 用相对于仓库的 glob 指定建议写入范围，`**` 匹配多层目录。状态会列出越界路径，原地任务会提示范围重叠。
-- `accept_cmd` 或 `[acceptance] cmd` 接收参数数组（如 `["python", "-m", "pytest"]`）或按 shell 引号规则解析的字符串。trio 会在 worker 目录之外查找可执行文件，使用清理后的环境直接运行。验收结束后，状态会记录退出码及最后 50 行输出。
+- `accept_cmd` 或 `[acceptance] cmd` 接收参数数组（如 `["python", "-m", "pytest"]`）或按 shell 引号规则解析的字符串。trio 会在 worker 目录之外查找可执行文件，使用清理后的环境直接运行。对 worktree 任务，trio 会在原仓库根目录依次检查 `.venv` 和 `venv`。找到含有 `Scripts/python.exe`（Windows）或 `bin/python`（POSIX）的环境后，设置 `VIRTUAL_ENV`，并把该环境的可执行文件目录放到 `PATH` 最前面。
+- 验收结束后，状态会记录退出码及最后 50 行输出。验收退出码非零或超时时，trio 会设置 `error_code=acceptance_failed`，添加警告和摘要前缀，并保留 worker 状态。`trio_apply` 仍可交付补丁，并返回验收警告。
+- 后台派发或续聊会返回 `wait_cmd`。在 Bash 中后台运行它，即可在进程退出时收到结果。也可以运行 `trio wait <conv_id> [--repo PATH] [--timeout SEC] [--interval SEC] [--json]`。默认使用当前目录，最多等待 3600 秒，每 3 秒检查一次。退出码 0 表示成功，1 表示 worker 或验收失败，2 表示等待超时，3 表示找不到会话或仓库。
 - 升级 trio 后需重启 MCP 宿主以刷新工具参数。服务端可从 `.trio/roles.toml` 的 `[dispatch] allow_unsandboxed_write`、`[status] include_diff` / `full`，或环境变量 `TRIO_ALLOW_UNSANDBOXED_WRITE`、`TRIO_INCLUDE_DIFF`、`TRIO_FULL` 取默认值。优先级从高到低为显式参数、环境变量、TOML。
 
 ## 角色

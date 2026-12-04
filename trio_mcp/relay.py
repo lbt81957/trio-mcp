@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from trio_mcp._subprocess import CREATE_NO_WINDOW
 from trio_mcp.acceptance import acceptance_args, run_acceptance
 from trio_mcp.adapters import AgyAdapter, ClaudeAdapter, CodexAdapter, TurnResult
 from trio_mcp.config import allow_write_default, load_roles, repo_settings, resolve_target, setting_section, snapshot_limit
@@ -45,7 +47,7 @@ from trio_mcp.workspace import (
 
 logger = logging.getLogger(__name__)
 REVIEW_INSTRUCTION = "End your FINAL message with a first line of exactly PASS or REVISE."
-MAX_STATUS_WAIT_SEC = 110
+ACCEPTANCE_FAILED = "acceptance_failed"
 EMPTY_RESPONSE_UNVERIFIED = "empty_response_unverified"
 
 
@@ -67,6 +69,20 @@ def apply_turn_result(conv: ConversationRecord, turn: TurnResult) -> None:
     conv.error = turn.raw_error
     conv.error_code = turn.error_code
     conv.updated_at = utc_now_iso()
+
+
+def _surface_acceptance_failure(conv: ConversationRecord) -> None:
+    result = conv.acceptance
+    if result is None or result.exit_code == 0 or conv.error_code == ACCEPTANCE_FAILED:
+        return
+    cmd = result.cmd
+    if isinstance(cmd, list):
+        cmd = subprocess.list2cmdline(cmd) if os.name == "nt" else shlex.join(cmd)
+    command_line = " ".join(cmd.splitlines())
+    conv.error_code = ACCEPTANCE_FAILED
+    conv.error = f"Host acceptance failed (exit {result.exit_code}): {command_line}"
+    conv.warnings.append(conv.error)
+    conv.last_summary = f"ACCEPTANCE FAILED (exit {result.exit_code}). {conv.last_summary}"
 
 
 def get_adapter(name: str):
@@ -202,7 +218,7 @@ def _dispatch_file_fingerprints(conv: ConversationRecord, cwd: Path, *, before_b
 
 
 def _finish_dispatch(
-    conv: ConversationRecord, turn: TurnResult, cwd: Path, before: dict | None, timeout: int,
+    conv: ConversationRecord, turn: TurnResult, cwd: Path, before: dict | None, timeout: int, repo_root: Path,
 ) -> None:
     conv.changed_paths = []
     conv.diff_stat = conv.diff_excerpt = ""
@@ -229,7 +245,7 @@ def _finish_dispatch(
             turn.ok = False
             turn.raw_error = str(exc)
     if conv.accept_cmd:
-        conv.acceptance = run_acceptance(conv.accept_cmd, cwd, timeout)
+        conv.acceptance = run_acceptance(conv.accept_cmd, cwd, timeout, repo_root)
     ignored_outputs = ignored_existing_paths(cwd, conv.block_paths if conv.worktree_path else block_paths)
     if ignored_outputs:
         conv.warnings.append(f"Included Git-ignored file blocks: {', '.join(ignored_outputs)}")
@@ -356,7 +372,7 @@ def _execute_turn(
         )
         if conv.mode == "dispatch":
             try:
-                _finish_dispatch(conv, turn, cwd, before, timeout)
+                _finish_dispatch(conv, turn, cwd, before, timeout, store.repo_root)
             except (OSError, RuntimeError) as exc:
                 turn.ok = False
                 turn.raw_error = "\n".join(filter(None, (turn.raw_error, f"Could not collect dispatch results: {exc}")))
@@ -379,6 +395,7 @@ def _execute_turn(
                 turn.error_code = "empty_response"
                 turn.raw_error = _empty_response_diagnostics(turn)
         apply_turn_result(conv, turn)
+        _surface_acceptance_failure(conv)
     if mode == "reply":
         conv.turn_count += 1
     return turn
@@ -400,6 +417,9 @@ def _run_conversation(
         conv.acceptance = None
         conv.diff_status = "unknown"
         conv.warnings = [warning for warning in conv.warnings if not warning.startswith(EMPTY_RESPONSE_UNVERIFIED)]
+        if conv.error_code == ACCEPTANCE_FAILED:
+            conv.warnings = [warning for warning in conv.warnings if warning != conv.error]
+            conv.last_summary = conv.last_response[:300]
     if background:
         return _launch_background_job(
             store, conv, prompt, run_id=run_id, sandbox=sandbox, mode=mode, session_id=session_id,
@@ -837,8 +857,7 @@ def is_pid_alive(pid: int) -> bool:
 
     try:
         # Reap exited children of a long-lived MCP server before probing their PIDs.
-        if os.waitpid(pid, os.WNOHANG)[0] == pid:
-            return False
+        return os.waitpid(pid, os.WNOHANG)[0] != pid
     except ChildProcessError:
         pass
     try:
@@ -846,7 +865,19 @@ def is_pid_alive(pid: int) -> bool:
     except ProcessLookupError:
         return False
     except PermissionError:
-        pass
+        return True
+    # A separate CLI process cannot reap a worker that is still a zombie under the MCP server.
+    ps = next((Path(path) for path in ("/bin/ps", "/usr/bin/ps") if os.path.isfile(path)), None)
+    if ps is not None and pid != os.getpid():
+        try:
+            result = subprocess.run(
+                [str(ps), "-p", str(pid), "-o", "stat="], cwd=ps.parent, capture_output=True, check=False,
+                creationflags=CREATE_NO_WINDOW,
+            )
+        except OSError:
+            pass
+        else:
+            return not result.stdout.lstrip().startswith(b"Z")
     return True
 
 
@@ -855,33 +886,39 @@ def refresh_worker_status(store: TrioStore, conv: ConversationRecord) -> Convers
         error = "Worker process exited unexpectedly (orphaned)"
         if store.read_only:
             latest = store.get_conversation(conv.conv_id)
-            if latest.status not in IN_PROGRESS or latest.pid != conv.pid or latest.run_id != conv.run_id:
-                return latest
-            return latest.model_copy(update={
-                "status": "failed", "error": error, "last_summary": error,
-                "verdict": "UNKNOWN" if latest.mode == "review" else latest.verdict,
-            })
-        changed = store.fail_running_worker(conv.conv_id, conv.pid, error)
-        conv = store.get_conversation(conv.conv_id)
-        if changed and conv.run_id:
-            job_file = store.logs_dir / f"{_job_stem(conv, conv.run_id)}.job.json"
-            try:
-                payload = json.loads(job_file.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                payload = {}
-            _remove_worker_temp(store, conv.conv_id)
-            finish_background_job(store, conv, job_file, payload if isinstance(payload, dict) else {})
+            if latest.status in IN_PROGRESS and latest.pid == conv.pid and latest.run_id == conv.run_id:
+                return latest.model_copy(update={
+                    "status": "failed", "error": error, "last_summary": error,
+                    "verdict": "UNKNOWN" if latest.mode == "review" else latest.verdict,
+                })
+            conv = latest
+        else:
+            changed = store.fail_running_worker(conv.conv_id, conv.pid, error)
+            conv = store.get_conversation(conv.conv_id)
+            if changed and conv.run_id:
+                job_file = store.logs_dir / f"{_job_stem(conv, conv.run_id)}.job.json"
+                try:
+                    payload = json.loads(job_file.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    payload = {}
+                _remove_worker_temp(store, conv.conv_id)
+                finish_background_job(store, conv, job_file, payload if isinstance(payload, dict) else {})
+    if conv.status not in IN_PROGRESS:
+        # Older rows may only record failure in the nested acceptance result.
+        _surface_acceptance_failure(conv)
     return conv
 
 
-def wait_for_conversation(store: TrioStore, conv_id: str, wait_sec: int) -> ConversationRecord:
-    deadline = time.monotonic() + min(max(wait_sec, 0), MAX_STATUS_WAIT_SEC)
+def wait_for_conversation(
+    store: TrioStore, conv_id: str, wait_sec: float, *, interval: float = 1,
+) -> ConversationRecord:
+    deadline = time.monotonic() + max(wait_sec, 0)
     while True:
         conv = refresh_worker_status(store, store.get_conversation(conv_id))
         remaining = deadline - time.monotonic()
         if conv.status not in IN_PROGRESS or remaining <= 0:
             return conv
-        time.sleep(min(1, remaining))
+        time.sleep(min(interval, remaining))
 
 
 def read_log_tail(store: TrioStore, conv: ConversationRecord, tail_lines: int) -> str:
@@ -1119,6 +1156,7 @@ def apply_worktree(
         raise RuntimeError(f"Worker {conv_id} is still running.")
     if conv.accept_cmd and conv.acceptance is None:
         raise RuntimeError(f"Host acceptance for {conv_id} has no confirmed completion.")
+    warnings = {"warnings": [conv.error]} if conv.error_code == ACCEPTANCE_FAILED and conv.error else {}
     ignored_outputs = ignored_existing_paths(target, conv.block_paths)
     patch, paths = worker_patch(target, _comparison_base(conv), ignored_outputs=ignored_outputs)
     source = git_root(store.repo_root)
@@ -1127,23 +1165,26 @@ def apply_worktree(
         return {
             "ok": False, "conv_id": conv_id, "mode": mode, "files_touched": [],
             "error_code": "permission_denied", "error": "Worker patch contains reserved or unsafe paths.",
-            "write_set_violations": forbidden,
+            "write_set_violations": forbidden, **warnings,
         }
     violations = outside_write_set(target, paths, conv.write_set)
     if violations and not allow_outside:
         return {
             "ok": False, "conv_id": conv_id, "mode": mode, "files_touched": [],
             "error_code": "permission_denied", "error": "Worker changed files outside write_set.",
-            "write_set_violations": violations, "hint": "Use allow_outside=True to apply these paths.",
+            "write_set_violations": violations, "hint": "Use allow_outside=True to apply these paths.", **warnings,
         }
     try:
         touched = apply_worker_patch(source, patch, paths)
     except (OSError, RuntimeError, ValueError) as exc:
         return {
             "ok": False, "conv_id": conv_id, "mode": mode, "files_touched": [],
-            "error_code": "operation_failed", "error": str(exc), "write_set_violations": violations,
+            "error_code": "operation_failed", "error": str(exc), "write_set_violations": violations, **warnings,
         }
-    return {"ok": True, "conv_id": conv_id, "mode": mode, "files_touched": touched, "write_set_violations": violations}
+    return {
+        "ok": True, "conv_id": conv_id, "mode": mode, "files_touched": touched, "write_set_violations": violations,
+        **warnings,
+    }
 
 
 def cleanup_worktree(

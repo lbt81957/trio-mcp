@@ -28,7 +28,7 @@ def acceptance_args(cmd: str | list[str]) -> list[str]:
     return args
 
 
-def _host_command(args: list[str], cwd: Path) -> tuple[list[str], dict[str, str]]:
+def _host_command(args: list[str], cwd: Path, repo_root: Path) -> tuple[list[str], dict[str, str]]:
     env = build_clean_env()
     for key in list(env):
         if key.upper().startswith(("GIT_", "LD_", "DYLD_", "PYTHON")) or key.upper() in {
@@ -37,7 +37,22 @@ def _host_command(args: list[str], cwd: Path) -> tuple[list[str], dict[str, str]
             del env[key]
     env.update(PYTHONIOENCODING="utf-8", NoDefaultCurrentDirectoryInExePath="1")
     cwd = cwd.resolve()
+    repo_root = repo_root.resolve()
     search = []
+    venv_scripts = None
+    scripts_name, python_name = ("Scripts", "python.exe") if os.name == "nt" else ("bin", "python")
+    for name in (".venv", "venv"):
+        venv = (repo_root / name).resolve()
+        scripts = (venv / scripts_name).resolve()
+        python = scripts / python_name
+        if (
+            not repo_root.is_relative_to(cwd) and not venv.is_relative_to(cwd) and not scripts.is_relative_to(cwd)
+            and python.is_file() and not python.resolve().is_relative_to(cwd)
+        ):
+            venv_scripts = scripts
+            search.append(str(scripts))
+            env["VIRTUAL_ENV"] = str(venv)
+            break
     for entry in env.get("PATH", os.defpath).split(os.pathsep):
         directory = Path(entry)
         if directory.is_absolute() and not directory.resolve().is_relative_to(cwd):
@@ -55,12 +70,15 @@ def _host_command(args: list[str], cwd: Path) -> tuple[list[str], dict[str, str]
         # A qualified path prevents Windows which/CreateProcess from consulting the process cwd.
         found = shutil.which(str(candidate), path=str(candidate.parent))
         if found:
-            resolved = Path(found).resolve()
+            found_path = Path(found)
+            resolved = found_path.resolve()
             if resolved.is_relative_to(cwd):
                 continue
             if os.name == "nt" and resolved.suffix.lower() not in {".exe", ".com"}:
                 continue
-            return [str(resolved), *args[1:]], env
+            # Python needs the venv path even when bin/python is a symlink to the base interpreter.
+            executable_path = found_path if found_path.parent.resolve() == venv_scripts else resolved
+            return [str(executable_path), *args[1:]], env
     raise ValueError(f"Acceptance executable {args[0]!r} was not found outside the worker directory.")
 
 
@@ -204,10 +222,10 @@ def _wait_for_posix_group(group: int) -> None:
         time.sleep(0.01)
 
 
-def run_acceptance(cmd: str | list[str], cwd: Path, timeout: int) -> AcceptanceResult:
+def run_acceptance(cmd: str | list[str], cwd: Path, timeout: int, repo_root: Path) -> AcceptanceResult:
     with tempfile.TemporaryFile() as output:
         try:
-            argv, env = _host_command(acceptance_args(cmd), cwd)
+            argv, env = _host_command(acceptance_args(cmd), cwd, repo_root)
             run = _run_windows if os.name == "nt" else _run_posix
             exit_code = run(argv, cwd, env, output, timeout)
         except subprocess.TimeoutExpired:
