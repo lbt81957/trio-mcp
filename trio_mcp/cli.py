@@ -21,6 +21,7 @@ from trio_mcp._subprocess import CREATE_NO_WINDOW
 from trio_mcp.adapters import AgyAdapter, ClaudeAdapter, CodexAdapter
 from trio_mcp.adapters.process import resolve_cli_command
 from trio_mcp.config import load_roles
+from trio_mcp.housekeeping import collect_garbage, disk_usage
 from trio_mcp.relay import (
     ACCEPTANCE_FAILED,
     apply_worktree,
@@ -89,8 +90,11 @@ def roles(
 
 
 @app.command()
-def doctor(json_out: bool = typer.Option(False, "--json", help="Print JSON output.")) -> None:
-    """Check Git and the three official AI CLIs (claude, codex, agy)."""
+def doctor(
+    repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
+    json_out: bool = typer.Option(False, "--json", help="Print JSON output."),
+) -> None:
+    """Check Git, the three official AI CLIs, and repository-local disk usage."""
     git_path = shutil.which("git")
     git_ver = ""
     if git_path:
@@ -109,8 +113,9 @@ def doctor(json_out: bool = typer.Option(False, "--json", help="Print JSON outpu
         tools[h.name] = {"status": tool_status, "version": h.version, "detail": h.auth_detail}
 
     ok = bool(git_path) and healthy_harnesses >= 2
+    usage = disk_usage(TrioStore(repo, read_only=True))
     if json_out:
-        typer.echo(json.dumps({"ok": ok, "tools": tools}, indent=2))
+        typer.echo(json.dumps({"ok": ok, "tools": tools, "disk_usage": usage}, indent=2))
     else:
         table = Table(title="trio-mcp Environment Doctor")
         table.add_column("Tool", style="bold")
@@ -120,6 +125,13 @@ def doctor(json_out: bool = typer.Option(False, "--json", help="Print JSON outpu
         for name, tool in tools.items():
             table.add_row(name, tool["status"], escape(tool["version"] or "-"), escape(tool["detail"]))
         console.print(table)
+        sizes = Table(title=escape(usage["path"]))
+        sizes.add_column("Subdirectory")
+        sizes.add_column("Bytes", justify="right")
+        for name, size in usage["subdirectories"].items():
+            sizes.add_row(escape(name), f"{size:,}")
+        sizes.add_row("Total (including root files)", f"{usage['total_bytes']:,}")
+        console.print(sizes)
     if not ok:
         raise typer.Exit(1)
 
@@ -430,6 +442,47 @@ def cleanup(
     res = cleanup_worktree(store, conv_id, delete_branch=not keep_branch, force=force)
     console.print_json(data=res)
     if not res["cleaned"]:
+        raise typer.Exit(1)
+
+
+@app.command()
+def gc(
+    repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
+    older_than_days: int = typer.Option(7, "--older-than-days", min=0, help="Age threshold for terminal conversations."),
+    apply_changes: bool = typer.Option(False, "--apply", help="Delete eligible items."),
+    include_unapplied: bool = typer.Option(False, "--include-unapplied", help="Include old worktrees with unapplied changes."),
+    prune_db: bool = typer.Option(False, "--prune-db", help="Drop expired conversation rows with no remaining artifacts."),
+    json_out: bool = typer.Option(False, "--json", help="Print JSON output."),
+) -> None:
+    """Preview or reclaim expired worktrees and other trio state."""
+    try:
+        result = collect_garbage(
+            repo, older_than_days=older_than_days, apply=apply_changes,
+            include_unapplied=include_unapplied, prune_db=prune_db,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        result = {"ok": False, "errors": [str(exc)]}
+    if json_out:
+        typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        if "categories" in result:
+            table = Table(title="Trio GC (applied)" if apply_changes else "Trio GC (dry run)")
+            table.add_column("Category")
+            table.add_column("Items", justify="right")
+            table.add_column("Bytes", justify="right")
+            for category, stats in result["categories"].items():
+                label = category.replace("_", " ")
+                if category == "unapplied_changes" and not include_unapplied:
+                    label += " (retained)"
+                items = [escape(item) for item in stats.get("items", [])]
+                if stats.get("omitted"):
+                    items.append(f"and {stats['omitted']} more")
+                table.add_row("\n".join([label, *items]), str(stats["count"]), f"{stats['bytes']:,}")
+            table.add_row("Total", str(result["total"]["count"]), f"{result['total']['bytes']:,}")
+            console.print(table)
+        for error in result.get("errors", []):
+            console.print(f"[red]{escape(error)}[/red]")
+    if not result["ok"]:
         raise typer.Exit(1)
 
 

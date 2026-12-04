@@ -88,6 +88,12 @@ trio setup-mcp --target all --apply    # 也可以指定 --target claude | codex
 - 后台派发或续聊会返回 `wait_cmd`。在 Bash 中后台运行它，即可在进程退出时收到结果。也可以运行 `trio wait <conv_id> [--repo PATH] [--timeout SEC] [--interval SEC] [--json]`。默认使用当前目录，最多等待 3600 秒，每 3 秒检查一次。退出码 0 表示成功，1 表示 worker 或验收失败，2 表示等待超时，3 表示找不到会话或仓库。
 - 升级 trio 后需重启 MCP 宿主以刷新工具参数。服务端可从 `.trio/roles.toml` 的 `[dispatch] allow_unsandboxed_write`、`[status] include_diff` / `full`，或环境变量 `TRIO_ALLOW_UNSANDBOXED_WRITE`、`TRIO_INCLUDE_DIFF`、`TRIO_FULL` 取默认值。优先级从高到低为显式参数、环境变量、TOML。
 
+## 清理磁盘空间
+
+- 运行 `trio gc --repo PATH` 或 `trio_gc(repo_path=PATH)` 预览可回收的 worktree、日志、回复和临时目录。加 `--apply` 或 `apply=True` 才会删除。默认时间阈值为七天，可用 `--older-than-days` / `older_than_days` 调整。运行中的任务会保留，回收含未应用改动的 worktree 需加 `--include-unapplied` / `include_unapplied=True`。加 `--prune-db` / `prune_db=True` 可在产物清理完后删除过期记录。
+- 应用成功会记录补丁信息，worktree 可留待 GC 或手动清理。运行 `trio doctor --repo PATH --json` 查看 `.trio` 各子目录的大小。GC 预览会显示文件大小，数据库回收空间在压缩后统计。
+- worker worktree 通过仓库本地的 Git 排除规则忽略常见 Python 和 pytest 产物。请把 pytest 的 base temp 目录放在 worktree 外，worker 已为临时文件提供独立目录。
+
 ## 角色
 
 | 角色 | 默认 CLI | 运行方式 | 默认 effort | 默认超时 |

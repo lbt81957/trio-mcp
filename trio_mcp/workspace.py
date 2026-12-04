@@ -23,22 +23,25 @@ from trio_mcp._subprocess import CREATE_NO_WINDOW
 
 logger = logging.getLogger(__name__)
 HUNK_HEADER = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
+WORKTREE_EXCLUDES = (b".pytest_tmp/", b".pytest_cache/", b"__pycache__/", b"*.pyc")
 
 
-def git_environment(index_file: Path | None = None) -> dict[str, str]:
+def git_environment(index_file: Path | None = None, object_dir: Path | None = None) -> dict[str, str]:
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
     if index_file is not None:
         env["GIT_INDEX_FILE"] = str(index_file)
+    if object_dir is not None:
+        env["GIT_OBJECT_DIRECTORY"] = str(object_dir)
     return env
 
 
 def git_run(
     cwd: Path, *args: str, check: bool = True, binary: bool = False,
-    data: bytes | None = None, index_file: Path | None = None,
+    data: bytes | None = None, index_file: Path | None = None, object_dir: Path | None = None,
 ) -> subprocess.CompletedProcess:
     try:
         result = subprocess.run(
-            ["git", "--no-optional-locks", "-C", str(cwd), *args], input=data, env=git_environment(index_file),
+            ["git", "--no-optional-locks", "-C", str(cwd), *args], input=data, env=git_environment(index_file, object_dir),
             capture_output=True, check=False, creationflags=CREATE_NO_WINDOW,
         )
     except FileNotFoundError as exc:
@@ -56,27 +59,44 @@ def git_root(cwd: Path) -> Path:
     return Path(git_run(cwd, "rev-parse", "--show-toplevel").stdout.strip()).resolve()
 
 
-def git_paths(cwd: Path, command: str, *args: str, index_file: Path | None = None) -> list[str]:
-    return git_run(cwd, command, "-z", *args, index_file=index_file).stdout.split("\0")[:-1]
+def add_worktree_excludes(cwd: Path) -> None:
+    # Git shares info/exclude between linked worktrees of this repository.
+    location = git_run(cwd, "rev-parse", "--git-path", "info/exclude").stdout.rstrip("\r\n")
+    exclude = cwd / location
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    with exclude.open("a+b") as file:
+        file.seek(0)
+        existing = file.read()
+        lines = set(existing.splitlines())
+        missing = [rule for rule in WORKTREE_EXCLUDES if rule not in lines]
+        if missing:
+            separator = b"\n" if existing and not existing.endswith(b"\n") else b""
+            file.write(separator + b"\n".join(missing) + b"\n")
+
+
+def git_paths(
+    cwd: Path, command: str, *args: str, index_file: Path | None = None, object_dir: Path | None = None,
+) -> list[str]:
+    return git_run(cwd, command, "-z", *args, index_file=index_file, object_dir=object_dir).stdout.split("\0")[:-1]
 
 
 def untracked_paths(cwd: Path) -> list[str]:
     return git_paths(cwd, "ls-files", "--others", "--exclude-standard")
 
 
-def git_patch(cwd: Path, *refs: str) -> bytes:
+def git_patch(cwd: Path, *refs: str, object_dir: Path | None = None) -> bytes:
     return git_run(
         cwd, "diff", "--binary", "--full-index", "--no-color", "--no-renames",
         "--src-prefix=a/", "--dst-prefix=b/", "--no-ext-diff", "--no-textconv",
-        "--ignore-submodules=none", *refs, "--", binary=True,
+        "--ignore-submodules=none", *refs, "--", binary=True, object_dir=object_dir,
     ).stdout
 
 
-def _add_paths(cwd: Path, paths: list[str], index_file: Path | None = None) -> None:
+def _add_paths(cwd: Path, paths: list[str], index_file: Path | None = None, object_dir: Path | None = None) -> None:
     if paths:
         git_run(
             cwd, "--literal-pathspecs", "add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul",
-            data=os.fsencode("\0".join(paths) + "\0"), index_file=index_file,
+            data=os.fsencode("\0".join(paths) + "\0"), index_file=index_file, object_dir=object_dir,
         )
 
 
@@ -129,6 +149,14 @@ def commit_snapshot(
     return snapshot, hashlib.sha256(git_patch(target, head, snapshot)).hexdigest(), sorted(skipped)
 
 
+def remove_read_only(remove, entry, failure):
+    entry = Path(entry)
+    if os.name != "nt" or not issubclass(failure[0], PermissionError) or entry.resolve() != entry:
+        raise failure[1]
+    entry.chmod(stat.S_IWRITE)
+    remove(entry)
+
+
 @contextmanager
 def temporary_workspace(prefix: str):
     root = Path(tempfile.gettempdir()).resolve()
@@ -139,13 +167,6 @@ def temporary_workspace(prefix: str):
     try:
         yield path
     finally:
-        def remove_read_only(remove, entry, failure):
-            entry = Path(entry)
-            if os.name != "nt" or not issubclass(failure[0], PermissionError) or entry.resolve() != entry:
-                raise failure[1]
-            entry.chmod(stat.S_IWRITE)
-            remove(entry)
-
         try:
             if path.resolve() != path or path.parent != root:
                 raise OSError(f"Temporary workspace resolves outside its expected location: {path}")
@@ -170,19 +191,24 @@ def _temporary_index(cwd: Path, *, copy_index: bool = False):
         yield index
 
 
-def changed_git_paths(cwd: Path, base: str, *refs: str) -> list[str]:
+def changed_git_paths(cwd: Path, base: str, *refs: str, object_dir: Path | None = None) -> list[str]:
     paths = git_paths(
-        cwd, "diff", "--name-only", "--no-renames", "--ignore-submodules=none", base, *refs,
+        cwd, "diff", "--name-only", "--no-renames", "--ignore-submodules=none", base, *refs, object_dir=object_dir,
     )
     return sorted(set(paths if refs else paths + untracked_paths(cwd)))
 
 
 def worker_patch(cwd: Path, base: str, *, ignored_outputs: list[str] | None = None) -> tuple[bytes, list[str]]:
     with _temporary_index(cwd, copy_index=True) as index:
-        git_run(cwd, "add", "-A", "--", ".", index_file=index)
-        _add_paths(cwd, ignored_outputs or [], index)
-        tree = git_run(cwd, "write-tree", index_file=index).stdout.strip()
-        return git_patch(cwd, base, tree), changed_git_paths(cwd, base, tree)
+        # A preview must not add the worker's uncommitted files to the repository's object store.
+        existing = git_run(cwd, "rev-parse", "--path-format=absolute", "--git-path", "objects").stdout.rstrip("\r\n")
+        objects = index.parent / "objects"
+        (objects / "info").mkdir(parents=True)
+        (objects / "info" / "alternates").write_bytes(os.fsencode(existing) + b"\n")
+        git_run(cwd, "add", "-A", "--", ".", index_file=index, object_dir=objects)
+        _add_paths(cwd, ignored_outputs or [], index, objects)
+        tree = git_run(cwd, "write-tree", index_file=index, object_dir=objects).stdout.strip()
+        return git_patch(cwd, base, tree, object_dir=objects), changed_git_paths(cwd, base, tree, object_dir=objects)
 
 
 def apply_worker_patch(cwd: Path, patch: bytes, paths: list[str]) -> list[str]:

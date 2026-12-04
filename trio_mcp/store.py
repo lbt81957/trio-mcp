@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -73,6 +74,8 @@ class ConversationRecord(BaseModel):
     diff_stat: str = ""
     diff_excerpt: str = ""
     diff_status: Literal["unknown", "clean", "changed"] = "unknown"
+    applied_at: str | None = None
+    applied_patch_hash: str | None = None
     error: str | None = None
     error_code: str | None = None
     verdict: str | None = None
@@ -104,6 +107,7 @@ class TrioStore:
         self.tmp_dir = self.trio_dir / "tmp"
         self.read_only = read_only
         self._initialized = False
+        self._transaction: ContextVar[sqlite3.Connection | None] = ContextVar("store_transaction", default=None)
 
     def _connect(self) -> sqlite3.Connection:
         if self.read_only:
@@ -114,7 +118,34 @@ class TrioStore:
         return conn
 
     @contextmanager
+    def write_transaction(self):
+        """Exclude new runs while modifying artifacts referenced by the store."""
+        if self._transaction.get() is not None:
+            yield
+            return
+        self._ensure_initialized()
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            token = self._transaction.set(conn)
+            try:
+                yield
+            finally:
+                self._transaction.reset(token)
+
+    @contextmanager
+    def _write_connection(self):
+        if (transaction := self._transaction.get()) is not None:
+            yield transaction
+            return
+        self._ensure_initialized()
+        with closing(self._connect()) as conn, conn:
+            yield conn
+
+    @contextmanager
     def _read_connection(self):
+        if (transaction := self._transaction.get()) is not None:
+            yield transaction
+            return
         if not self.read_only:
             self._ensure_initialized()
             with closing(self._connect()) as conn:
@@ -223,7 +254,7 @@ class TrioStore:
                 ("cleaned", "INTEGER NOT NULL DEFAULT 0"),
                 ("allow_unsandboxed_write", "INTEGER NOT NULL DEFAULT 0"),
                 ("dispatch_details", "TEXT"),
-                ("error_code", "TEXT"),
+                ("error_code", "TEXT"), ("applied_at", "TEXT"), ("applied_patch_hash", "TEXT"),
             ):
                 if name not in columns:
                     conn.execute(f"ALTER TABLE conversations ADD COLUMN {name} {kind}")
@@ -239,8 +270,7 @@ class TrioStore:
             self.init_workspace()
 
     def save_conversation(self, conv: ConversationRecord, *, start_reply: bool = False) -> None:
-        self._ensure_initialized()
-        with closing(self._connect()) as conn, conn:
+        with self._write_connection() as conn:
             result = conn.execute(
                 """
                 INSERT INTO conversations (
@@ -249,8 +279,9 @@ class TrioStore:
                     clean_context, turn_count,
                     status, pid, run_id, last_summary, last_response, diff_stat,
                     diff_excerpt, error, verdict, revise_count, escalation_advisory, created_at, updated_at,
-                    original_prompt, review_key, retry_of, cleaned, allow_unsandboxed_write, dispatch_details, error_code
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    original_prompt, review_key, retry_of, cleaned, allow_unsandboxed_write, dispatch_details, error_code,
+                    applied_at, applied_patch_hash
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(conv_id) DO UPDATE SET
                     harness=excluded.harness,
                     role=excluded.role,
@@ -284,7 +315,9 @@ class TrioStore:
                     retry_of=excluded.retry_of,
                     cleaned=excluded.cleaned,
                     allow_unsandboxed_write=excluded.allow_unsandboxed_write,
-                    dispatch_details=excluded.dispatch_details
+                    dispatch_details=excluded.dispatch_details,
+                    applied_at=excluded.applied_at,
+                    applied_patch_hash=excluded.applied_patch_hash
                 WHERE NOT ? OR (conversations.status NOT IN ('queued', 'running', 'cleaned')
                     AND NOT conversations.cleaned AND conversations.turn_count = excluded.turn_count)
                 """,
@@ -324,6 +357,8 @@ class TrioStore:
                     json.dumps({**conv.model_dump(include=_DISPATCH_FIELDS), "accept_cmd": conv.accept_cmd})
                     if conv.mode == "dispatch" else None,
                     conv.error_code,
+                    conv.applied_at,
+                    conv.applied_patch_hash,
                     start_reply,
                 ),
             )
@@ -349,6 +384,8 @@ class TrioStore:
             model=row.get("model"),
             timeout_sec=row.get("timeout_sec"),
             base_sha=row.get("base_sha"),
+            applied_at=row.get("applied_at"),
+            applied_patch_hash=row.get("applied_patch_hash"),
             clean_context=bool(row["clean_context"]),
             turn_count=row["turn_count"],
             status=status,
@@ -391,13 +428,20 @@ class TrioStore:
         return [self._row_to_record(r) for r in rows]
 
     def active_runs_at(self, cwd: str) -> list[ConversationRecord]:
-        self._ensure_initialized()
-        with closing(self._connect()) as conn:
+        with self._read_connection() as conn:
             rows = conn.execute(
                 "SELECT * FROM conversations WHERE cwd = ? AND status IN ('queued', 'running')",
                 (cwd,),
-            ).fetchall()
+            ).fetchall() if conn else []
         return [self._row_to_record(row) for row in rows]
+
+    def delete_conversations(self, conv_ids: list[str]) -> None:
+        with self._write_connection() as conn:
+            conn.executemany("DELETE FROM conversations WHERE conv_id = ?", ((conv_id,) for conv_id in conv_ids))
+
+    def vacuum(self) -> None:
+        with closing(self._connect()) as conn:
+            conn.execute("VACUUM")
 
     def set_worker_pid(self, conv_id: str, run_id: str, pid: int) -> None:
         self._ensure_initialized()
@@ -405,8 +449,7 @@ class TrioStore:
             conn.execute("UPDATE conversations SET pid = ? WHERE conv_id = ? AND run_id = ?", (pid, conv_id, run_id))
 
     def fail_running_worker(self, conv_id: str, pid: int | None, error: str) -> bool:
-        self._ensure_initialized()
-        with closing(self._connect()) as conn, conn:
+        with self._write_connection() as conn:
             result = conn.execute(
                 """
                 UPDATE conversations SET status = 'failed', error = ?, last_summary = ?, updated_at = ?,

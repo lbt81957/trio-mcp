@@ -4,6 +4,7 @@ import os
 import shlex
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -182,6 +183,9 @@ def test_legacy_sqlite_schema_migrates_without_losing_records(store):
     conv = store.get_conversation("old")
     assert conv.remote_session_id == "old-session"
     assert (conv.effort, conv.model, conv.timeout_sec, conv.base_sha) == (None, None, None, None)
+    assert conv.applied_at is conv.applied_patch_hash is None
+    with closing(sqlite3.connect(store.db_path)) as conn:
+        assert {"applied_at", "applied_patch_hash"} <= {column[1] for column in conn.execute("PRAGMA table_info(conversations)")}
     result = relay.reply_peer(store, conv_id="old", message="Continue", adapter_override=FakeAdapter())
     assert result.conversation.effort == "medium"
     assert result.conversation.timeout_sec == 600
@@ -847,6 +851,7 @@ def test_mcp_server_tools_and_structured_errors(store):
         "trio_status",
         "trio_apply",
         "trio_cleanup",
+        "trio_gc",
     }
 
     roles_data = mcp_call("trio_roles", repo_path=str(store.repo_root))
@@ -1245,6 +1250,16 @@ def test_worker_temp_cleanup_failure_is_logged(store, caplog):
         result = relay.dispatch_peer(store, prompt="Build", use_worktree=False, adapter_override=FakeAdapter())
     assert result.conversation.status == "done"
     assert "Could not remove worker temporary directory" in caplog.text and "locked" in caplog.text
+
+
+def test_worker_temp_cleanup_removes_read_only_git_objects(store):
+    objects = store.tmp_dir / "wrk_readonly" / ".git" / "objects" / "01"
+    objects.mkdir(parents=True)
+    blob = objects / "aabbcc"
+    blob.write_bytes(b"git object")
+    blob.chmod(stat.S_IREAD)
+    relay._remove_worker_temp(store, "wrk_readonly")
+    assert not (store.tmp_dir / "wrk_readonly").exists()
 
 
 def test_detached_worker_passes_temp_to_the_cli_and_publishes_completion(store, tmp_path, monkeypatch):
@@ -2347,5 +2362,194 @@ def test_resolve_cli_command_unwraps_npm_cmd_shim_on_windows(tmp_path, monkeypat
     plain_argv, plain_resolved = resolve_cli_command("plain", ["--flag"])
     assert plain_argv == ["cmd.exe", "/c", str(plain_cmd), "--flag"]
     assert plain_resolved == str(plain_cmd)
+
+
+def test_gc_previews_and_reclaims_artifacts(store):
+    def dispatch(edit=None):
+        return relay.dispatch_peer(store, prompt="Build", adapter_override=FakeAdapter(edit=edit)).conversation
+
+    def age(conv):
+        conv.updated_at = "2000-01-01T00:00:00+00:00"
+        store.save_conversation(conv)
+
+    applied = dispatch(lambda cwd: (cwd / "delivered.txt").write_bytes(b"applied"))
+    clean = dispatch()
+    dirty = dispatch(commit_edit)
+    young = dispatch()
+    shared = dispatch()
+    clean.last_response = "x" * 100_000
+    for conv in (clean, dirty, shared):
+        age(conv)
+
+    queued = save_running(store, "conv_queued")
+    queued.status = "queued"
+    age(queued)
+    active = save_running(store, "rev_active")
+    active.mode = "review"
+    active.cwd = shared.cwd
+    age(active)
+
+    repo = {"repo_path": str(store.repo_root)}
+    delivery = mcp_call("trio_apply", conv_id=applied.conv_id, **repo)
+    applied = store.get_conversation(applied.conv_id)
+    assert delivery["ok"] and delivery["applied_at"] == applied.applied_at
+    assert "trio_gc" in delivery["hint"] and "trio_cleanup" in delivery["hint"]
+    assert len(applied.applied_patch_hash) == 64
+    assert Path(applied.cwd).is_dir() and (store.repo_root / "delivered.txt").read_bytes() == b"applied"
+
+    temp_dirs = [store.tmp_dir / applied.conv_id, store.tmp_dir / "orphan"]
+    scratch_dirs = [store.scratch_ctx_dir / clean.conv_id, store.scratch_ctx_dir / "agy_orphan"]
+    retained = [
+        store.tmp_dir / queued.conv_id,
+        store.scratch_ctx_dir / f"agy_{active.conv_id}",
+        store.scratch_ctx_dir / applied.conv_id,
+        store.scratch_ctx_dir / f"agy_{applied.conv_id}",
+    ]
+    for directory in temp_dirs + scratch_dirs + retained:
+        directory.mkdir(parents=True)
+        (directory / "payload").write_bytes(b"payload")
+    old_log = store.logs_dir / f"reply_{clean.conv_id}_t2.stdout.log"
+    old_log.write_bytes(b"log")
+    retained_log = store.logs_dir / f"{clean.conv_id}-{queued.conv_id}.stderr.log"
+    retained_log.write_bytes(b"live log")
+    young_log = store.logs_dir / f"dispatch_{young.conv_id}.stdout.log"
+    young_log.touch()
+    store.write_response(clean)
+    store.write_response(queued)
+    old_responses = [store.response_path(conv.conv_id) for conv in (clean, dirty, shared)]
+    removed = [Path(applied.cwd), Path(clean.cwd), old_log, *old_responses, *temp_dirs, *scratch_dirs]
+    retained.extend([Path(dirty.cwd), Path(young.cwd), Path(shared.cwd), retained_log, young_log, store.response_path(queued.conv_id)])
+
+    stale = store.worktrees_dir / "stale-registration"
+    git(store.repo_root, "worktree", "add", "--detach", str(stale))
+    shutil.rmtree(stale)
+    git_before = git(store.repo_root, "worktree", "list", "--porcelain").stdout
+    db_before = store.db_path.read_bytes()
+    objects = store.repo_root / ".git" / "objects"
+    objects_before = set(objects.rglob("*"))
+
+    preview = mcp_call("trio_gc", **repo, prune_db=True)
+    categories = preview["categories"]
+    assert preview["ok"] and preview["dry_run"]
+    assert categories["worktrees"]["count"] == 2 and categories["worktrees"]["bytes"] > 0
+    assert categories["unapplied_changes"]["items"] == [f".trio/worktrees/{dirty.conv_id}"]
+    assert categories["tmp"]["bytes"] == categories["scratch_ctx"]["bytes"] == 14
+    assert categories["scratch_ctx"]["items"] == sorted(path.relative_to(store.repo_root).as_posix() for path in scratch_dirs)
+    assert categories["logs"]["bytes"] == 3
+    assert categories["responses"]["items"] == sorted(path.relative_to(store.repo_root).as_posix() for path in old_responses)
+    assert categories["responses"]["bytes"] == 100_000 + len(dirty.last_response) + len(shared.last_response)
+    assert not categories["database"]["count"]  # The active log also names the old conversation.
+    assert preview["total"]["count"] == 10
+    assert all(path.exists() for path in removed + retained)
+    assert store.db_path.read_bytes() == db_before and set(objects.rglob("*")) == objects_before
+    assert git(store.repo_root, "worktree", "list", "--porcelain").stdout == git_before
+
+    collected = CliRunner().invoke(cli.app, ["gc", "--repo", str(store.repo_root), "--apply", "--json"])
+    assert collected.exit_code == 0, collected.output
+    result = json.loads(collected.stdout)
+    assert result["total"] == preview["total"] and not result["dry_run"]
+    assert not any(path.exists() for path in removed)
+    assert all(path.exists() for path in retained)
+    assert store.get_conversation(clean.conv_id).cleaned
+    for conv in (applied, clean):
+        assert git(store.repo_root, "branch", "--list", conv.branch_name).stdout == ""
+    assert "stale-registration" not in git(store.repo_root, "worktree", "list", "--porcelain").stdout
+
+    retained_log.unlink()
+    preview = mcp_call("trio_gc", **repo, include_unapplied=True, prune_db=True)
+    assert preview["categories"]["database"]["items"] == sorted([clean.conv_id, dirty.conv_id])
+    result = mcp_call("trio_gc", **repo, apply=True, include_unapplied=True, prune_db=True)
+    assert result["ok"] and result["categories"]["unapplied_changes"]["count"] == 1
+    assert result["categories"]["database"]["count"] == 2 and result["categories"]["database"]["bytes"] > 0
+    for conv in (clean, dirty):
+        with pytest.raises(KeyError):
+            store.get_conversation(conv.conv_id)
+    assert not Path(dirty.cwd).exists() and Path(shared.cwd).is_dir()
+
+
+def test_gc_protects_edits_made_after_apply_and_caps_preview(store):
+    conv = relay.dispatch_peer(store, prompt="Build", adapter_override=FakeAdapter(
+        edit=lambda cwd: (cwd / "delivered.txt").write_bytes(b"applied"),
+    )).conversation
+    assert relay.apply_worktree(store, conv.conv_id)["ok"]
+    (Path(conv.cwd) / "delivered.txt").write_bytes(b"changed since apply")
+    for i in range(35):
+        (store.tmp_dir / f"orphan-{i:02}").mkdir(parents=True)
+    preview = mcp_call("trio_gc", repo_path=str(store.repo_root), older_than_days=0)
+    assert preview["categories"]["worktrees"]["count"] == 0
+    assert preview["categories"]["unapplied_changes"]["count"] == 1
+    temp = preview["categories"]["tmp"]
+    assert (temp["count"], len(temp["items"]), temp["omitted"]) == (35, 30, 5)
+
+
+def test_mcp_caps_path_and_warning_output_without_changing_stored_data(store):
+    paths = [f"path-{i:02}.txt" for i in range(35)]
+
+    def edit(cwd):
+        for path in paths:
+            (cwd / path).touch()
+
+    repo = {"repo_path": str(store.repo_root)}
+    with patch.object(relay, "get_adapter", return_value=FakeAdapter(edit=edit)):
+        dispatched = mcp_call("trio_dispatch", **repo, prompt="Build", write_set=["allowed/**"], background=False)
+        conv_id = dispatched["conv_id"]
+        replied = mcp_call("trio_reply", **repo, conv_id=conv_id, message="Continue")
+    conv = store.get_conversation(conv_id)
+    warning = f"Write-set violations: {', '.join(paths[:30])} and 5 more"
+    assert conv.changed_paths == conv.write_set_violations == paths
+    assert conv.warnings == [f"Write-set violations: {', '.join(paths)}"]
+    conv.warnings.extend(f"Warning {i}" for i in range(35))
+    store.save_conversation(conv)
+    status = mcp_call("trio_status", **repo, conv_id=conv_id)
+    for result in (dispatched, replied, status):
+        assert result["changed_paths"] == result["write_set_violations"] == paths[:30]
+        assert result["changed_paths_total"] == result["write_set_violations_total"] == 35
+        assert result["warnings"][0] == warning
+    listed = mcp_call("trio_status", **repo)["conversations"][0]
+    for result in (listed, status):
+        assert len(result["warnings"]) == 30 and result["warnings_total"] == 36
+        assert result["warnings"][0] == warning
+    assert store.get_conversation(conv_id).warnings == conv.warnings
+
+
+def test_worker_git_excludes_keep_generated_files_out_of_diff_and_apply(store):
+    ignore = store.repo_root / ".git" / "info" / "exclude"
+    ignore.write_bytes(b"existing.ignore")
+    artifacts = [".pytest_tmp/report", ".pytest_cache/cache", "pkg/__pycache__/module", "pkg/module.pyc"]
+
+    def edit(cwd):
+        for path in artifacts + ["existing.ignore", "deliver.txt"]:
+            target = cwd / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"output")
+
+    conv = relay.dispatch_peer(store, prompt="Build", adapter_override=FakeAdapter(edit=edit)).conversation
+    assert conv.changed_paths == ["deliver.txt"]
+    assert git(conv.cwd, "check-ignore", *artifacts).stdout.splitlines() == artifacts
+    assert relay.apply_worktree(store, conv.conv_id)["files_touched"] == ["deliver.txt"]
+    assert not any((store.repo_root / path).exists() for path in artifacts)
+    relay.dispatch_peer(store, prompt="Build again", adapter_override=FakeAdapter())
+    lines = ignore.read_bytes().splitlines()
+    assert lines[0] == b"existing.ignore" and len(lines) == len(set(lines)) == 5
+
+
+def test_doctor_reports_trio_disk_usage(store, monkeypatch):
+    for adapter in (cli.ClaudeAdapter, cli.CodexAdapter, cli.AgyAdapter):
+        monkeypatch.setattr(adapter, "health_check", lambda self: AdapterHealth(
+            name=self.name, installed=True, authenticated=True,
+        ))
+    (store.logs_dir / "nested").mkdir(parents=True)
+    (store.logs_dir / "nested" / "run.log").write_bytes(b"one")
+    store.worktrees_dir.mkdir()
+    (store.worktrees_dir / "worker").write_bytes(b"second")
+    store.db_path.write_bytes(b"1234567")
+    args = ["doctor", "--repo", str(store.repo_root)]
+    result = CliRunner().invoke(cli.app, [*args, "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["disk_usage"] == {
+        "path": str(store.trio_dir), "subdirectories": {"logs": 3, "worktrees": 6}, "total_bytes": 16,
+    }
+    result = CliRunner().invoke(cli.app, args)
+    assert result.exit_code == 0 and "worktrees" in result.stdout and "Total" in result.stdout
 
 

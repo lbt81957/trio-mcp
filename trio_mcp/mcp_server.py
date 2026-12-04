@@ -12,6 +12,7 @@ from typing import Literal, Optional
 from mcp.server.mcpserver import MCPServer
 
 from trio_mcp.config import bool_default, load_roles, repo_settings, setting_section
+from trio_mcp.housekeeping import collect_garbage
 from trio_mcp.relay import (
     ACCEPTANCE_FAILED,
     apply_worktree,
@@ -25,12 +26,13 @@ from trio_mcp.relay import (
     review_diff,
     wait_for_conversation,
 )
-from trio_mcp.store import IN_PROGRESS, TrioStore
+from trio_mcp.store import IN_PROGRESS, ConversationRecord, TrioStore
 
 mcp = MCPServer("trio-mcp")
 Role = Literal["strategist", "architect", "reviewer", "coder"]
 Harness = Literal["claude", "codex", "agy"]
 MAX_STATUS_WAIT_SEC = 110
+MAX_RESULT_ITEMS = 30
 
 _HARNESS_WEB = {
     "agy": {"web": True, "web_detail": "Built-in search and URL reads, subject to Antigravity permissions."},
@@ -74,17 +76,33 @@ def _get_store(repo_path: str) -> TrioStore:
     return store
 
 
+def _cap_result_lists(data: dict, conv: ConversationRecord) -> dict:
+    for field in ("changed_paths", "write_set_violations", "warnings"):
+        if field in data and len(data[field]) > MAX_RESULT_ITEMS:
+            data[f"{field}_total"] = len(data[field])
+            data[field] = data[field][:MAX_RESULT_ITEMS]
+    violations = conv.write_set_violations
+    if len(violations) > MAX_RESULT_ITEMS and "warnings" in data:
+        prefix = "Write-set violations: "
+        summary = f"{prefix}{', '.join(violations[:MAX_RESULT_ITEMS])} and {len(violations) - MAX_RESULT_ITEMS} more"
+        data["warnings"] = [summary if warning.startswith(prefix) else warning for warning in data["warnings"]]
+    return data
+
+
 def _execution_fields(out) -> dict:
     conv = out.conversation
-    return {
+    return _cap_result_lists({
         "status": conv.status,
         "resumable": conv.resumable,
         "ok": conv.status in IN_PROGRESS or (conv.status == "done" and conv.error_code != ACCEPTANCE_FAILED),
         "response": conv.last_response if conv.status not in IN_PROGRESS else "",
         "error": conv.error,
         "error_code": conv.error_code,
-        **({"diff_status": conv.diff_status, "warnings": conv.warnings} if conv.mode == "dispatch" else {}),
-    }
+        **({
+            "diff_status": conv.diff_status, "changed_paths": conv.changed_paths,
+            "write_set_violations": conv.write_set_violations, "warnings": conv.warnings,
+        } if conv.mode == "dispatch" else {}),
+    }, conv)
 
 
 def _wait_command(store: TrioStore, conv_id: str) -> str:
@@ -381,7 +399,7 @@ def trio_status(
         data["response_path"] = str(store.response_path(conv.conv_id))
         if tail_lines > 0:
             data["log_tail"] = read_log_tail(store, conv, tail_lines)
-        return json.dumps(data, ensure_ascii=False, indent=2)
+        return json.dumps(_cap_result_lists(data, conv), ensure_ascii=False, indent=2)
     compact = {"conv_id", "harness", "role", "mode", "status", "verdict", "updated_at"}
     convs = []
     for conv in store.list_conversations(limit=limit):
@@ -393,7 +411,7 @@ def trio_status(
             row["warnings"] = conv.warnings
         summary = conv.last_summary if conv.error_code == ACCEPTANCE_FAILED else conv.last_response or conv.last_summary
         row["last_summary"] = summary[:200]
-        convs.append(row)
+        convs.append(_cap_result_lists(row, conv))
     return json.dumps({"conversations": convs}, ensure_ascii=False, indent=2)
 
 
@@ -434,6 +452,27 @@ def trio_cleanup(
     store = _get_store(repo_path)
     res = cleanup_worktree(store, conv_id, delete_branch=delete_branch, force=force)
     return json.dumps(res, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+@_handle_tool_errors
+def trio_gc(
+    repo_path: str = ".",
+    older_than_days: int = 7,
+    apply: bool = False,
+    include_unapplied: bool = False,
+    prune_db: bool = False,
+) -> str:
+    """Preview reclaimable trio state in the original repository. Pass an absolute repo_path.
+
+    Set apply=True to delete eligible artifacts, include_unapplied=True to include old
+    worktrees with unapplied changes, and prune_db=True to drop expired rows with no artifacts.
+    """
+    result = collect_garbage(
+        _repo_root(repo_path), older_than_days=older_than_days, apply=apply,
+        include_unapplied=include_unapplied, prune_db=prune_db,
+    )
+    return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
 
 
 def run_mcp_server() -> None:

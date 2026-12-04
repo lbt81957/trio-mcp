@@ -88,6 +88,12 @@ Statuses are `queued`, `running`, `done`, `failed` and `timeout`. A single-job l
 - Run the `wait_cmd` returned by a background dispatch or reply in a background Bash process to receive the result on exit. You can also run `trio wait <conv_id> [--repo PATH] [--timeout SEC] [--interval SEC] [--json]`. Defaults are the current directory, 3600 seconds, and a 3-second poll interval. Exit codes are 0 for success, 1 for worker or acceptance failure, 2 for a wait timeout, and 3 for an unknown ID or repository.
 - Restart the MCP host after updating trio to refresh tool schemas. Server defaults come from `[dispatch] allow_unsandboxed_write` and `[status] include_diff` / `full` in `.trio/roles.toml`, or `TRIO_ALLOW_UNSANDBOXED_WRITE`, `TRIO_INCLUDE_DIFF` and `TRIO_FULL`. Explicit arguments override environment variables, which override TOML.
 
+## Housekeeping
+
+- Run `trio gc --repo PATH` or `trio_gc(repo_path=PATH)` to preview reclaimable worktrees, logs, responses, and temporary directories. Use `--apply` or `apply=True` to delete. The default age threshold is seven days (`--older-than-days` / `older_than_days`). Active runs are kept, and worktrees with unapplied changes require `--include-unapplied` / `include_unapplied=True`. Use `--prune-db` / `prune_db=True` to remove old records after their artifacts are gone.
+- Successful apply records the patch and leaves the worktree available for GC or explicit cleanup. Run `trio doctor --repo PATH --json` for the size of each `.trio` subdirectory. GC previews show file sizes and estimate database savings only after compaction.
+- Worker worktrees use Git's repository-local excludes for common Python and pytest artifacts. Keep pytest's base temp directory outside the worktree. The worker already provides an isolated temporary directory.
+
 ## Roles
 
 | Role | Harness | Runs as | Effort | Timeout |

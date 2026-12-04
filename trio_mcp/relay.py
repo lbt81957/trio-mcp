@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -24,6 +25,7 @@ from trio_mcp.adapters import AgyAdapter, ClaudeAdapter, CodexAdapter, TurnResul
 from trio_mcp.config import allow_write_default, load_roles, repo_settings, resolve_target, setting_section, snapshot_limit
 from trio_mcp.store import IN_PROGRESS, ConversationRecord, TrioStore, utc_now_iso
 from trio_mcp.workspace import (
+    add_worktree_excludes,
     apply_file_blocks,
     apply_worker_patch,
     changed_git_paths,
@@ -37,6 +39,7 @@ from trio_mcp.workspace import (
     ignored_existing_paths,
     outside_write_set,
     parse_file_blocks,
+    remove_read_only,
     review_files,
     untracked_paths,
     validate_write_set,
@@ -131,6 +134,7 @@ def _create_isolated_worktree(
     branch_name = f"trio/{conv_id}"
     source = git_root(store.repo_root)
     base_sha = _git(source, "rev-parse", "HEAD").stdout.strip()
+    add_worktree_excludes(source)
     if snapshot == "working":
         untracked = untracked_paths(source)
         patch = git_patch(source, base_sha)
@@ -298,7 +302,7 @@ def _remove_worker_temp(store: TrioStore, conv_id: str) -> None:
         resolved_path = path.resolve()
         if resolved_root != store.tmp_dir or resolved_path != path or resolved_path.parent != resolved_root:
             raise OSError(f"Temporary directory resolves outside its expected location: {resolved_path}")
-        shutil.rmtree(path)
+        shutil.rmtree(path, onerror=remove_read_only)
     except FileNotFoundError:
         pass
     except (OSError, RuntimeError) as exc:
@@ -401,6 +405,20 @@ def _execute_turn(
     return turn
 
 
+def _start_conversation(store: TrioStore, conv: ConversationRecord, mode: str) -> None:
+    with store.write_transaction():
+        cwd = Path(conv.cwd)
+        if mode == "ask" and conv.clean_context and cwd == store.scratch_ctx_dir / conv.conv_id:
+            cwd.mkdir(exist_ok=True)
+        if not cwd.is_dir():
+            raise RuntimeError(f"Working directory for {conv.conv_id} no longer exists: {cwd}")
+        if mode == "reply":
+            latest = store.get_conversation(conv.conv_id)
+            conv.applied_at = latest.applied_at
+            conv.applied_patch_hash = latest.applied_patch_hash
+        store.save_conversation(conv, start_reply=mode == "reply")
+
+
 def _run_conversation(
     store: TrioStore,
     conv: ConversationRecord,
@@ -428,7 +446,7 @@ def _run_conversation(
     conv.pid = None
     conv.run_id = run_id
     conv.error = conv.error_code = None
-    store.save_conversation(conv, start_reply=mode == "reply")
+    _start_conversation(store, conv, mode)
     try:
         turn = _execute_turn(
             store, conv, prompt, run_id=run_id, sandbox=sandbox, mode=mode,
@@ -508,7 +526,7 @@ def _launch_background_job(
     conv.error = conv.error_code = None
     conv.last_summary = f"Queued in background ({conv.harness}, effort={conv.effort})..."
     conv.updated_at = utc_now_iso()
-    store.save_conversation(conv, start_reply=mode == "reply")
+    _start_conversation(store, conv, mode)
 
     env = os.environ.copy()
     # Run the same checkout as the launcher, including when invoked from a worktree.
@@ -540,10 +558,14 @@ def _launch_background_job(
             )
     except OSError as exc:
         _remove_worker_temp(store, conv_id)
-        if store.fail_running_worker(conv_id, None, f"Could not launch background worker: {exc}"):
-            failed = store.get_conversation(conv_id)
-            finish_background_job(store, failed, job_file, job_payload)
-            store.write_response(failed)
+        with store.write_transaction():
+            if store.fail_running_worker(conv_id, None, f"Could not launch background worker: {exc}"):
+                failed = store.get_conversation(conv_id)
+                finish_background_job(store, failed, job_file, job_payload)
+                try:
+                    store.write_response(failed)
+                except OSError:
+                    logger.exception("Could not write response file for %s", conv_id)
     else:
         store.set_worker_pid(conv_id, run_id, proc.pid)
     return RelayOutcome(conversation=store.get_conversation(conv_id))
@@ -576,7 +598,6 @@ def ask_peer(
     target_cwd = store.repo_root
     if use_clean:
         target_cwd = (store.scratch_ctx_dir / conv_id).resolve()
-        target_cwd.mkdir(parents=True, exist_ok=True)
 
     now = utc_now_iso()
     conv = ConversationRecord(
@@ -695,9 +716,10 @@ def dispatch_peer(
     target_cwd = store.repo_root
     if eff_worktree:
         limit = snapshot_limit(settings) if snapshot == "working" else 0
-        worktree_path, branch_name, base_sha, snapshot_sha, overlay_hash, skipped_paths = _create_isolated_worktree(
-            store, conv_id, snapshot, limit,
-        )
+        with store.write_transaction():
+            worktree_path, branch_name, base_sha, snapshot_sha, overlay_hash, skipped_paths = _create_isolated_worktree(
+                store, conv_id, snapshot, limit,
+            )
         if skipped_paths:
             warnings.append(f"Working snapshot skipped files over the {limit}-byte untracked budget: {', '.join(skipped_paths)}")
         target_cwd = worktree_path
@@ -807,7 +829,6 @@ def retry_peer(
     retry_cwd = original.cwd
     if fresh_scratch:
         scratch = store.scratch_ctx_dir / new_id
-        scratch.mkdir()
         retry_cwd = str(scratch.resolve())
     now = utc_now_iso()
     conv = ConversationRecord(
@@ -893,16 +914,17 @@ def refresh_worker_status(store: TrioStore, conv: ConversationRecord) -> Convers
                 })
             conv = latest
         else:
-            changed = store.fail_running_worker(conv.conv_id, conv.pid, error)
-            conv = store.get_conversation(conv.conv_id)
-            if changed and conv.run_id:
-                job_file = store.logs_dir / f"{_job_stem(conv, conv.run_id)}.job.json"
-                try:
-                    payload = json.loads(job_file.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    payload = {}
-                _remove_worker_temp(store, conv.conv_id)
-                finish_background_job(store, conv, job_file, payload if isinstance(payload, dict) else {})
+            with store.write_transaction():
+                changed = store.fail_running_worker(conv.conv_id, conv.pid, error)
+                conv = store.get_conversation(conv.conv_id)
+                if changed and conv.run_id:
+                    job_file = store.logs_dir / f"{_job_stem(conv, conv.run_id)}.job.json"
+                    try:
+                        payload = json.loads(job_file.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        payload = {}
+                    _remove_worker_temp(store, conv.conv_id)
+                    finish_background_job(store, conv, job_file, payload if isinstance(payload, dict) else {})
     if conv.status not in IN_PROGRESS:
         # Older rows may only record failure in the nested acceptance result.
         _surface_acceptance_failure(conv)
@@ -1141,6 +1163,13 @@ def get_worktree_diff(store: TrioStore, conv_id: str) -> tuple[ConversationRecor
 def apply_worktree(
     store: TrioStore, conv_id: str, *, mode: str = "patch", allow_outside: bool = False,
 ) -> dict[str, Any]:
+    with store.write_transaction():
+        return _apply_worktree(store, conv_id, mode=mode, allow_outside=allow_outside)
+
+
+def _apply_worktree(
+    store: TrioStore, conv_id: str, *, mode: str, allow_outside: bool,
+) -> dict[str, Any]:
     if mode != "patch":
         raise ValueError("mode must be 'patch'.")
     conv = refresh_worker_status(store, store.get_conversation(conv_id))
@@ -1181,16 +1210,53 @@ def apply_worktree(
             "ok": False, "conv_id": conv_id, "mode": mode, "files_touched": [],
             "error_code": "operation_failed", "error": str(exc), "write_set_violations": violations, **warnings,
         }
+    conv.applied_at = utc_now_iso()
+    conv.applied_patch_hash = hashlib.sha256(patch).hexdigest()
+    store.save_conversation(conv)
     return {
         "ok": True, "conv_id": conv_id, "mode": mode, "files_touched": touched, "write_set_violations": violations,
+        "applied_at": conv.applied_at,
+        "hint": "Reclaim the worktree with trio_gc (apply=True) or trio_cleanup (force=True).",
         **warnings,
     }
 
 
+def worktree_unapplied_changes(
+    store: TrioStore, conv: ConversationRecord, wt_path: Path | None, branch_ref: str | None,
+) -> tuple[list[str], int]:
+    dirty_files: list[str] = []
+    refs: list[str] = []
+    if wt_path and wt_path.is_dir():
+        entries = iter(_git(wt_path, "status", "--porcelain", "-z", "--untracked-files=all").stdout.split("\0"))
+        for entry in entries:
+            if entry:
+                dirty_files.append(entry[3:])
+                if "R" in entry[:2] or "C" in entry[:2]:
+                    next(entries, None)  # The following path is the rename/copy source.
+        dirty_files.extend(ignored_existing_paths(wt_path, conv.block_paths))
+        refs.append(_git(wt_path, "rev-parse", "HEAD").stdout.strip())
+    if branch_ref:
+        refs.append(branch_ref)
+    if not refs:
+        return dirty_files, 0
+    base_ref = _comparison_base(conv)
+    main_head = _git(store.repo_root, "rev-parse", "--verify", "HEAD", check=False).stdout.strip()
+    not_refs = [ref for ref in (base_ref, main_head) if ref]
+    ahead_commits = int(_git(store.repo_root, "rev-list", "--count", *refs, "--not", *not_refs).stdout)
+    return dirty_files, ahead_commits
+
+
 def cleanup_worktree(
-    store: TrioStore, conv_id: str, *, delete_branch: bool = True, force: bool = False,
+    store: TrioStore, conv_id: str, *, delete_branch: bool = True, force: bool = False, preserve_age: bool = False,
 ) -> dict[str, Any]:
     """Remove an isolated git worktree and optionally delete its temporary branch."""
+    with store.write_transaction():
+        return _cleanup_worktree(store, conv_id, delete_branch=delete_branch, force=force, preserve_age=preserve_age)
+
+
+def _cleanup_worktree(
+    store: TrioStore, conv_id: str, *, delete_branch: bool, force: bool, preserve_age: bool,
+) -> dict[str, Any]:
     conv = refresh_worker_status(store, store.get_conversation(conv_id))
     if conv.status in IN_PROGRESS:
         raise RuntimeError(f"Worker {conv_id} is still running; check status before cleanup.")
@@ -1205,23 +1271,7 @@ def cleanup_worktree(
         branch_ref and _git(store.repo_root, "show-ref", "--verify", "--quiet", branch_ref, check=False).returncode == 0
     )
     if not force:
-        dirty_files: list[str] = []
-        refs: list[str] = []
-        if wt_path and wt_path.is_dir():
-            entries = iter(_git(wt_path, "status", "--porcelain", "-z", "--untracked-files=all").stdout.split("\0"))
-            for entry in entries:
-                if entry:
-                    dirty_files.append(entry[3:])
-                    if "R" in entry[:2] or "C" in entry[:2]:
-                        next(entries, None)  # The following path is the rename/copy source.
-            dirty_files.extend(ignored_existing_paths(wt_path, conv.block_paths))
-            refs.append(_git(wt_path, "rev-parse", "HEAD").stdout.strip())
-        if branch_exists and branch_ref:
-            refs.append(branch_ref)
-        base_ref = _comparison_base(conv)
-        main_head = _git(store.repo_root, "rev-parse", "--verify", "HEAD", check=False).stdout.strip()
-        not_refs = [ref for ref in (base_ref, main_head) if ref]
-        ahead_commits = int(_git(store.repo_root, "rev-list", "--count", *refs, "--not", *not_refs).stdout) if refs else 0
+        dirty_files, ahead_commits = worktree_unapplied_changes(store, conv, wt_path, branch_ref if branch_exists else None)
         if dirty_files or ahead_commits:
             return {
                 "conv_id": conv_id,
@@ -1258,7 +1308,8 @@ def cleanup_worktree(
     cleaned = (not wt_path or removed_worktree) and (not delete_branch or not branch_exists or deleted_branch)
     if cleaned:
         conv.cleaned = True
-        conv.updated_at = utc_now_iso()
+        if not preserve_age:
+            conv.updated_at = utc_now_iso()
         store.save_conversation(conv)
     return {
         "conv_id": conv_id,
