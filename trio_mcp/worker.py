@@ -9,6 +9,7 @@ import traceback
 from pathlib import Path
 
 from trio_mcp.adapters.process import ORIGINAL_PYTHONPATH
+from trio_mcp.housekeeping import start_auto_gc
 from trio_mcp.relay import _execute_turn, _remove_worker_temp, finish_background_job, write_job_file
 from trio_mcp.store import TrioStore, utc_now_iso
 
@@ -39,6 +40,8 @@ def run_background_job(repo_root: Path, conv_id: str, job_file: Path, adapter_ov
         store.save_conversation(conv)
         payload["status"] = "running"
         write_job_file(job_file, payload)
+        if mode == "dispatch" and adapter_override is None:
+            start_auto_gc(store.repo_root)
         if mode == "reply" and payload.get("next_turn_count"):
             conv.turn_count = payload["next_turn_count"] - 1
         _execute_turn(

@@ -4,7 +4,7 @@
 
 **Success criteria**:
 - `trio doctor --json` returns exit code `0` and `"ok": true` (Git + at least two of `claude`, `codex`, `agy` are `OK`).
-- `trio` is registered in the host's MCP config and exposes all 8 tools (`trio_roles`, `trio_ask`, `trio_reply`, `trio_dispatch`, `trio_review`, `trio_status`, `trio_retry`, `trio_cleanup`).
+- `trio` is registered in the host's MCP config and exposes the five [MCP tools](../README.md#mcp-tools).
 - A smoke test via `trio ask --json` exits `0` with `turn.ok == true` and `turn.response_text` containing `TRIO_SMOKE_OK`.
 
 **Guardrails**:
@@ -55,13 +55,8 @@
   - Codex runs `codex mcp add trio -- <trio_exe> mcp`.
 - **IF FAIL**: Report the exact CLI error or config path and **STOP**.
 
-### Step 6 — Set Codex MCP Tool Timeout
-- **RUN**: If registering for Codex, inspect `~/.codex/config.toml` under the `[mcp_servers.trio]` table created by `codex mcp add`.
-- **ACTION**: Append `tool_timeout_sec = 900` inside that existing `[mcp_servers.trio]` section (do NOT duplicate the header or hardcode another machine's executable path):
-  ```toml
-  tool_timeout_sec = 900
-  ```
-- **EXPECT**: `[mcp_servers.trio]` preserves `command` / `args` from `setup-mcp` and has `tool_timeout_sec = 900` (preventing Codex from timing out sync `trio_ask` / `trio_review` calls; `trio_dispatch` already defaults to `background=true` in MCP).
+### Step 6 — Check the Host Tool Timeout
+Ask, dispatch and reply wait up to 50 seconds by default. For hosts with a shorter timeout, set `sync_wait_sec` in trio's TOML. For hosts that use long status waits, give the tool call enough time for the requested wait (up to 110 seconds).
 
 ### Step 7 — Smoke Test Peer Relay
 - **RUN**: Pick a healthy harness other than the current host (e.g., inside Claude Code, test `codex` or `agy`):
@@ -72,8 +67,7 @@
 - **IF FAIL**: Read `<repo>/.trio/logs/ask_*.stderr.log` and report the exact error.
 
 ### Step 8 — Reload & Verify Tool Discovery
-- **ACTION**: Ask the user to reload or open a new chat in `<host>`, then verify all 8 MCP tools appear:
-  `trio_roles`, `trio_ask`, `trio_reply`, `trio_dispatch`, `trio_review`, `trio_status`, `trio_retry`, `trio_cleanup`.
+- **ACTION**: Reload the host and verify the five [MCP tools](../README.md#mcp-tools). Call `trio_status` to see the available agents.
 
 ### Step 9 — Final Report Template
 Report concisely using this structure:
@@ -82,7 +76,7 @@ trio-mcp version : ...
 Doctor summary   : git=..., claude=..., codex=..., agy=...
 Registered hosts : ...
 Smoke test       : <peer> -> turn.ok=true/false
-Next step        : Reload / open a new chat in <host> to activate the 7 trio_* MCP tools.
+Next step        : Reload / open a new chat in <host> to activate the five trio MCP tools.
 ```
 
 ---
@@ -99,8 +93,8 @@ Next step        : Reload / open a new chat in <host> to activate the 7 trio_* M
 | Symptom | Likely Cause | Fix |
 |---|---|---|
 | `trio: command not found` | `.venv/Scripts` (or `bin`) not in `PATH` | Use full path to `.venv/Scripts/trio.exe` or add it to `PATH` |
-| Host times out on `trio_ask` / `trio_review` | Client MCP tool timeout < 120s | Set `tool_timeout_sec = 900` in `~/.codex/config.toml`; use `trio_dispatch(background=true)` for coding |
+| Host times out waiting for a worker | The host timeout is shorter than the wait | Reduce `sync_wait_sec` for launches or `wait_sec` for status |
 | `agy` fails with auth / `NO_AUTH` | Antigravity IDE not signed in | Sign in via Antigravity IDE; `trio` already strips `ANTIGRAVITY_*` env vars in child processes |
-| `error_code: "permission_denied"` on Windows dispatch | Native Windows Claude Code lacks OS write sandbox | Use default `role="coder"` (`codex`), run in WSL2, or use CLI `--allow-unsandboxed-write` |
+| `error_code: "permission_denied"` on Windows dispatch | Native Windows Claude Code lacks OS write sandbox | Use the default harness (`codex`), run in WSL2, or use CLI `--allow-unsandboxed-write` |
 | Background worker stuck in `running` | Host rebooted or worker killed | Run `trio status` — dead PIDs are updated to `status="failed"` with `orphaned` noted in `error` |
 | `trio cleanup` refuses to delete | Dirty files or unmerged commits ahead of `base_sha` & `HEAD` | Merge or inspect via `trio diff <wrk_id>`, then pass `--force` (`force=true`) to discard |

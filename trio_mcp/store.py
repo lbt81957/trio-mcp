@@ -424,7 +424,7 @@ class TrioStore:
             if conn is None:
                 return []
             rows = conn.execute(
-                "SELECT * FROM conversations ORDER BY updated_at DESC LIMIT ?",
+                "SELECT * FROM conversations ORDER BY updated_at DESC, rowid DESC LIMIT ?",
                 (limit,),
             ).fetchall()
         return [self._row_to_record(r) for r in rows]
@@ -434,6 +434,13 @@ class TrioStore:
             rows = conn.execute(
                 "SELECT * FROM conversations WHERE cwd = ? AND status IN ('queued', 'running')",
                 (cwd,),
+            ).fetchall() if conn else []
+        return [self._row_to_record(row) for row in rows]
+
+    def conversations_at_worktree(self, path: str) -> list[ConversationRecord]:
+        with self._read_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM conversations WHERE worktree_path = ? OR cwd = ?", (path, path),
             ).fetchall() if conn else []
         return [self._row_to_record(row) for row in rows]
 

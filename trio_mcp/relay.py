@@ -13,7 +13,6 @@ import subprocess
 import sys
 import time
 import uuid
-from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +23,7 @@ from trio_mcp.acceptance import acceptance_args, run_acceptance
 from trio_mcp.adapters import AgyAdapter, ClaudeAdapter, CodexAdapter, TurnResult
 from trio_mcp.adapters.base import HOST_LIMIT, host_limit_error
 from trio_mcp.adapters.process import ORIGINAL_PYTHONPATH, SOURCE_ROOT
-from trio_mcp.config import allow_write_default, load_roles, repo_settings, resolve_target, setting_section, snapshot_limit
+from trio_mcp.config import allow_write_default, load_settings, run_defaults, setting_section, snapshot_limit
 from trio_mcp.store import IN_PROGRESS, ConversationRecord, TrioStore, utc_now_iso
 from trio_mcp.workspace import (
     CACHE_PATHSPECS,
@@ -60,6 +59,7 @@ REVIEW_INSTRUCTION = "End your FINAL message with a first line of exactly PASS o
 ACCEPTANCE_FAILED = "acceptance_failed"
 EMPTY_RESPONSE_UNVERIFIED = "empty_response_unverified"
 IGNORED_REPORT_LIMIT = 30
+IN_PLACE_WARNING = "In-place dispatch overlaps with active worker "
 
 
 class RelayOutcome(BaseModel):
@@ -325,12 +325,6 @@ def _job_stem(conv: ConversationRecord, run_id: str) -> str:
     return conv.conv_id if run_id == f"dispatch_{conv.conv_id}" else run_id
 
 
-def _role_timeout(store: TrioStore, conv: ConversationRecord) -> int:
-    role = conv.role or {"ask": "strategist", "dispatch": "coder", "review": "reviewer"}[conv.mode]
-    roles = load_roles(store.repo_root)
-    return roles[role].timeout_sec if role in roles else 1800
-
-
 def _worker_temp_env(store: TrioStore, conv_id: str) -> dict[str, str]:
     path = store.tmp_dir / conv_id
     path.mkdir(parents=True, exist_ok=True)
@@ -371,11 +365,13 @@ def _execute_turn(
         prompt = f"Repository context (auto-included)\n\n{context_file.read_text(encoding='utf-8')}\n\n{prompt}"
     if conv.mode == "dispatch":
         prompt = _dispatch_prompt(prompt, conv)
-    if conv.mode == "review" or conv.role == "reviewer":
+    if conv.mode == "review":
         prompt = f"{prompt}\n\n{REVIEW_INSTRUCTION}"
     adapter = adapter_override or get_adapter(conv.harness)
     use_worker_temp = worker or conv.mode == "dispatch"
-    timeout = conv.timeout_sec if conv.timeout_sec is not None else _role_timeout(store, conv)
+    timeout = conv.timeout_sec
+    if timeout is None:
+        timeout = run_defaults(load_settings(store.repo_root), conv.mode, conv.harness).timeout_sec
     before = None
     retry_state = None
     blocks_mode = conv.mode == "dispatch" and conv.write_mode == "blocks"
@@ -401,7 +397,7 @@ def _execute_turn(
                 )
                 session_id = None
         if (
-            isinstance(adapter, AgyAdapter) and conv.mode == "ask" and conv.clean_context
+            isinstance(adapter, AgyAdapter) and conv.mode != "dispatch" and conv.clean_context
             and cwd.parent == store.scratch_ctx_dir and cwd.resolve() == cwd
         ):
             extra_env["allow_scratch_writes"] = True
@@ -458,7 +454,7 @@ def _execute_turn(
 def _start_conversation(store: TrioStore, conv: ConversationRecord, mode: str) -> None:
     with store.write_transaction():
         cwd = Path(conv.cwd)
-        if mode == "ask" and conv.clean_context and cwd == store.scratch_ctx_dir / conv.conv_id:
+        if mode in {"ask", "review"} and conv.clean_context and cwd == store.scratch_ctx_dir / conv.conv_id:
             cwd.mkdir(exist_ok=True)
         if not cwd.is_dir():
             raise RuntimeError(f"Working directory for {conv.conv_id} no longer exists: {cwd}")
@@ -471,6 +467,9 @@ def _start_conversation(store: TrioStore, conv: ConversationRecord, mode: str) -
             conv.pending_ignored_paths = latest.pending_ignored_paths
         if conv.retry_of and conv.mode == "dispatch" and not conv.worktree_path:
             _check_in_place_retry(store.get_conversation(conv.retry_of))
+        if conv.mode == "dispatch" and not conv.worktree_path:
+            conv.warnings = [warning for warning in conv.warnings if not warning.startswith(IN_PLACE_WARNING)]
+            conv.warnings.extend(_in_place_warnings(store, conv))
         store.save_conversation(conv, start_reply=mode == "reply")
 
 
@@ -502,6 +501,10 @@ def _run_conversation(
     conv.run_id = run_id
     conv.error = conv.error_code = None
     _start_conversation(store, conv, mode)
+    if mode == "dispatch" and adapter_override is None:
+        from trio_mcp.housekeeping import start_auto_gc
+
+        start_auto_gc(store.repo_root)
     try:
         turn = _execute_turn(
             store, conv, prompt, run_id=run_id, sandbox=sandbox, mode=mode,
@@ -630,8 +633,7 @@ def ask_peer(
     store: TrioStore,
     *,
     prompt: str,
-    to: str | None = None,
-    role: str | None = "strategist",
+    to: str = "codex",
     effort: str | None = None,
     model: str | None = None,
     clean_context: bool | None = None,
@@ -639,10 +641,11 @@ def ask_peer(
     background: bool = False,
     adapter_override: Any | None = None,
 ) -> RelayOutcome:
-    """Consult another AI harness read-only (default: strategist -> agy with zero codebase context)."""
-    harness_name, norm_role, cfg = resolve_target(to, role, store.repo_root)
+    """Consult another AI harness read-only."""
+    harness_name = to.strip().lower()
+    cfg = run_defaults(load_settings(store.repo_root), "ask", harness_name)
     use_clean = cfg.clean_context if clean_context is None else clean_context
-    eff_effort = effort if effort is not None else (cfg.effort or "high")
+    eff_effort = effort if effort is not None else cfg.effort
     eff_model = model if model is not None else cfg.model
     eff_timeout = timeout_sec if timeout_sec is not None else cfg.timeout_sec
 
@@ -658,7 +661,6 @@ def ask_peer(
     conv = ConversationRecord(
         conv_id=conv_id,
         harness=harness_name,
-        role=norm_role,
         mode="ask",
         cwd=str(target_cwd),
         effort=eff_effort,
@@ -684,15 +686,15 @@ def _check_write_dispatch(harness: str, allowed: bool) -> list[str]:
     return [f"{harness} has no OS write sandbox on Windows; writes are checked by write_set/snapshot guards"]
 
 
-def _in_place_warnings(store: TrioStore, write_set: list[str] | None) -> list[str]:
-    if not write_set:
-        return []
+def _in_place_warnings(store: TrioStore, conv: ConversationRecord) -> list[str]:
     warnings = []
     for active in store.active_runs_at(str(store.repo_root)):
-        if active.worktree_path or active.mode != "dispatch" or not active.write_set:
+        if active.worktree_path or active.mode != "dispatch" or active.conv_id == conv.conv_id:
             continue
-        if refresh_worker_status(store, active).status in IN_PROGRESS and write_sets_overlap(write_set, active.write_set):
-            warnings.append(f"write_set may overlap with in-place worker {active.conv_id}: {active.write_set}")
+        if conv.write_set and active.write_set and not write_sets_overlap(conv.write_set, active.write_set):
+            continue
+        if refresh_worker_status(store, active).status in IN_PROGRESS:
+            warnings.append(f"{IN_PLACE_WARNING}{active.conv_id} in this repository.")
     return warnings
 
 
@@ -715,9 +717,8 @@ def dispatch_peer(
     store: TrioStore,
     *,
     prompt: str,
-    to: str | None = None,
-    role: str | None = "coder",
-    use_worktree: bool | None = None,
+    to: str = "codex",
+    use_worktree: bool = True,
     effort: str | None = None,
     model: str | None = None,
     timeout_sec: int | None = None,
@@ -725,20 +726,28 @@ def dispatch_peer(
     allow_unsandboxed_write: bool | None = None,
     snapshot: str = "head",
     write_set: list[str] | None = None,
-    write_mode: str = "direct",
+    write_mode: str | None = None,
     accept_cmd: str | list[str] | None = None,
     extra_read_dirs: list[str] | None = None,
     adapter_override: Any | None = None,
 ) -> RelayOutcome:
     """Dispatch a coding task into an isolated git worktree (sync or detached background job)."""
-    harness_name, norm_role, cfg = resolve_target(to, role, store.repo_root)
-    eff_worktree = True if use_worktree is None else use_worktree
-    if snapshot not in {"head", "working"} or (snapshot == "working" and not eff_worktree):
+    harness_name = to.strip().lower()
+    if snapshot not in {"head", "working"} or (snapshot == "working" and not use_worktree):
         raise ValueError("snapshot must be 'head' or 'working', and 'working' requires a worktree.")
+    settings = load_settings(store.repo_root)
+    cfg = run_defaults(settings, "dispatch", harness_name)
+    dispatch = setting_section(settings, "dispatch")
+    options = dispatch | setting_section(dispatch, harness_name)
+    if write_mode is None:
+        write_mode = options.get("write_mode", "direct")
+    if extra_read_dirs is None:
+        extra_read_dirs = options.get("extra_read_dirs", [])
+    if not isinstance(extra_read_dirs, list) or any(not isinstance(path, str) for path in extra_read_dirs):
+        raise ValueError("extra_read_dirs must be a list of directory paths.")
     if write_mode not in {"direct", "blocks"}:
         raise ValueError("write_mode must be 'direct' or 'blocks'.")
     write_set = validate_write_set(write_set)
-    settings = repo_settings(store.repo_root)
     warnings = []
     if write_mode == "direct":
         if allow_unsandboxed_write is None:
@@ -748,7 +757,7 @@ def dispatch_peer(
         accept_cmd = setting_section(settings, "acceptance").get("cmd")
     if accept_cmd is not None and not acceptance_args(accept_cmd):
         accept_cmd = None
-    eff_effort = effort if effort is not None else (cfg.effort or "xhigh")
+    eff_effort = effort if effort is not None else cfg.effort
     eff_model = model if model is not None else cfg.model
     eff_timeout = timeout_sec if timeout_sec is not None else cfg.timeout_sec
 
@@ -758,7 +767,7 @@ def dispatch_peer(
     if extra_read_dirs:
         if harness_name != "claude" or write_mode != "direct":
             raise ValueError("extra_read_dirs is supported for direct Claude dispatch.")
-        worker_dir = (store.worktrees_dir / conv_id).resolve() if eff_worktree else store.repo_root
+        worker_dir = (store.worktrees_dir / conv_id).resolve() if use_worktree else store.repo_root
         read_dirs = _resolve_extra_read_dirs(extra_read_dirs, worker_dir)
 
     store.init_workspace()
@@ -769,7 +778,7 @@ def dispatch_peer(
     overlay_hash: str | None = None
     skipped_paths: list[str] = []
     target_cwd = store.repo_root
-    if eff_worktree:
+    if use_worktree:
         limit = snapshot_limit(settings) if snapshot == "working" else 0
         with store.write_transaction():
             worktree_path, branch_name, base_sha, snapshot_sha, overlay_hash, skipped_paths = _create_isolated_worktree(
@@ -778,20 +787,17 @@ def dispatch_peer(
         if skipped_paths:
             warnings.append(f"Working snapshot skipped files over the {limit}-byte untracked budget: {', '.join(skipped_paths)}")
         target_cwd = worktree_path
-    else:
-        warnings.extend(_in_place_warnings(store, write_set))
 
     now = utc_now_iso()
     conv = ConversationRecord(
         conv_id=conv_id,
         harness=harness_name,
-        role=norm_role,
         mode="dispatch",
         cwd=str(target_cwd),
         worktree_path=str(worktree_path) if worktree_path else None,
         branch_name=branch_name,
         base_sha=base_sha,
-        snapshot=snapshot if eff_worktree else None,
+        snapshot=snapshot if use_worktree else None,
         snapshot_sha=snapshot_sha,
         snapshot_overlay_hash=overlay_hash,
         snapshot_skipped_paths=skipped_paths,
@@ -856,14 +862,14 @@ def retry_peer(
         _check_in_place_retry(original)
     if original.status not in {"failed", "timeout"} and not empty_done:
         raise ValueError(f"Conversation {conv_id} must be failed, timed out, or completed without output to retry.")
-    fresh_scratch = original.mode == "ask" and original.harness == "agy" and original.clean_context
+    fresh_scratch = original.mode in {"ask", "review"} and original.clean_context
     if original.cleaned or (not fresh_scratch and not Path(original.cwd).is_dir()):
         raise RuntimeError(f"Working directory for {conv_id} no longer exists or has been cleaned up: {original.cwd}")
     if original.mode == "dispatch" and original.worktree_path:
         _check_worktree_retry(store, original, original.worktree_path)
     warnings = []
     if _sandbox_for(original) == "workspace-write":
-        allowed = original.allow_unsandboxed_write or allow_write_default(repo_settings(store.repo_root), original.harness)
+        allowed = original.allow_unsandboxed_write or allow_write_default(load_settings(store.repo_root), original.harness)
         warnings.extend(_check_write_dispatch(original.harness, allowed))
 
     prompt, review_key = original.original_prompt, original.review_key
@@ -882,8 +888,6 @@ def retry_peer(
 
     if original.snapshot_skipped_paths:
         warnings.append(f"Working snapshot skipped untracked files: {', '.join(original.snapshot_skipped_paths)}")
-    if not original.worktree_path:
-        warnings.extend(_in_place_warnings(store, original.write_set))
     prefix = {"ask": "conv", "dispatch": "wrk", "review": "rev"}[original.mode]
     new_id = f"{prefix}_{uuid.uuid4().hex[:8]}"
     retry_cwd = original.cwd
@@ -892,7 +896,7 @@ def retry_peer(
         retry_cwd = str(scratch.resolve())
     now = utc_now_iso()
     conv = ConversationRecord(
-        conv_id=new_id, harness=original.harness, role=original.role, mode=original.mode,
+        conv_id=new_id, harness=original.harness, mode=original.mode,
         cwd=retry_cwd, worktree_path=original.worktree_path, branch_name=original.branch_name,
         clean_context=original.clean_context, base_sha=original.base_sha, effort=original.effort,
         model=original.model, timeout_sec=timeout_sec if timeout_sec is not None else original.timeout_sec,
@@ -907,7 +911,7 @@ def retry_peer(
         warnings=warnings,
     )
     if conv.timeout_sec is None:
-        conv.timeout_sec = _role_timeout(store, conv)
+        conv.timeout_sec = run_defaults(load_settings(store.repo_root), conv.mode, conv.harness).timeout_sec
     return _run_conversation(
         store, conv, prompt, background=background, run_id=f"{conv.mode}_{new_id}",
         sandbox=_sandbox_for(conv),
@@ -1019,28 +1023,30 @@ def read_log_tail(store: TrioStore, conv: ConversationRecord, tail_lines: int) -
     paths = [
         store.logs_dir / f"{run_id}.{kind}.log"
         for run_id in run_ids
-        for kind in ("stdout", "stderr", "worker")
+        for kind in ("stdout", "stderr")
     ]
+    worker_logs = [store.logs_dir / f"{run_id}.worker.log" for run_id in run_ids]
     if not conv.run_id or conv.run_id == f"dispatch_{conv.conv_id}":
-        paths.append(store.logs_dir / f"{conv.conv_id}.worker.log")
+        worker_logs.append(store.logs_dir / f"{conv.conv_id}.worker.log")
 
-    latest = None
-    latest_mtime = -1
-    for path in paths:
-        try:
-            stat = path.stat()
-        except FileNotFoundError:
-            continue
-        if stat.st_size and stat.st_mtime_ns > latest_mtime:
-            latest = path
-            latest_mtime = stat.st_mtime_ns
-    if latest is None:
-        return ""
-    try:
-        with latest.open(encoding="utf-8", errors="replace") as log_file:
-            return "".join(deque(log_file, maxlen=tail_lines))
-    except FileNotFoundError:
-        return ""
+    for candidates in (paths, worker_logs):
+        available = []
+        for path in candidates:
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            if stat.st_size:
+                available.append((stat.st_mtime_ns, path))
+        for _, path in sorted(available, reverse=True):
+            try:
+                with path.open("rb") as log_file:
+                    size = log_file.seek(0, os.SEEK_END)
+                    log_file.seek(max(0, size - max(16384, tail_lines * 256)))
+                    return "".join(log_file.read().decode("utf-8", "replace").splitlines(keepends=True)[-tail_lines:])
+            except OSError:
+                continue
+    return ""
 
 
 def reply_peer(
@@ -1054,7 +1060,7 @@ def reply_peer(
     background: bool = False,
     adapter_override: Any | None = None,
 ) -> RelayOutcome:
-    """Continue a lossless multi-turn ask or dispatch conversation."""
+    """Continue a conversation in its original mode."""
     conv = refresh_worker_status(store, store.get_conversation(conv_id))
     cwd = Path(conv.cwd)
     if not cwd.is_dir():
@@ -1068,12 +1074,14 @@ def reply_peer(
 
     sandbox = _sandbox_for(conv)
     eff_effort = effort if effort is not None else conv.effort
-    if eff_effort is None:
-        eff_effort = "medium" if conv.mode == "ask" else "high"
     eff_model = model if model is not None else conv.model
     eff_timeout = timeout_sec if timeout_sec is not None else conv.timeout_sec
-    if eff_timeout is None:
-        eff_timeout = _role_timeout(store, conv)
+    if eff_timeout is None or eff_effort is None:
+        defaults = run_defaults(load_settings(store.repo_root), conv.mode, conv.harness)
+        if eff_effort is None:
+            eff_effort = defaults.effort
+        if eff_timeout is None:
+            eff_timeout = defaults.timeout_sec
     run_id = f"reply_{conv_id}_t{conv.turn_count + 1}"
 
     conv.effort = eff_effort
@@ -1099,6 +1107,11 @@ def _parse_review_verdict(text: str) -> str:
 
 
 def apply_review_result(store: TrioStore, conv: ConversationRecord, turn: TurnResult, review_key: str) -> None:
+    if turn.ok and not turn.timed_out and not turn.response_text.strip():
+        turn.ok = False
+        turn.response_text = ""
+        turn.error_code = "empty_response"
+        turn.raw_error = _empty_response_diagnostics(turn)
     apply_turn_result(conv, turn)
     verdict = _parse_review_verdict(turn.response_text) if turn.ok and not turn.timed_out else "UNKNOWN"
     conv.verdict = verdict
@@ -1117,9 +1130,9 @@ def apply_review_result(store: TrioStore, conv: ConversationRecord, turn: TurnRe
 def review_diff(
     store: TrioStore,
     *,
-    to: str | None = None,
-    role: str | None = "reviewer",
+    to: str = "codex",
     target_conv_id: str | None = None,
+    review: list[str] | None = None,
     focus: str | None = None,
     effort: str | None = None,
     model: str | None = None,
@@ -1130,8 +1143,9 @@ def review_diff(
     adapter_override: Any | None = None,
 ) -> RelayOutcome:
     """Run a zero-context read-only code review over repo or worktree diff."""
-    harness_name, norm_role, cfg = resolve_target(to, role, store.repo_root)
-    eff_effort = effort if effort is not None else (cfg.effort or "high")
+    harness_name = to.strip().lower()
+    cfg = run_defaults(load_settings(store.repo_root), "review", harness_name)
+    eff_effort = effort if effort is not None else cfg.effort
     eff_model = model if model is not None else cfg.model
     eff_timeout = timeout_sec if timeout_sec is not None else cfg.timeout_sec
 
@@ -1145,7 +1159,27 @@ def review_diff(
 
     review_key = target_conv_id or f"{review_root}:HEAD"
     store.init_workspace()
-    if files is not None:
+    if review:
+        targets, paths = [], []
+        for entry in dict.fromkeys(review):
+            try:
+                targets.append(store.get_conversation(entry))
+            except KeyError:
+                paths.append(entry)
+        if len(targets) == 1 and not paths:
+            target = targets[0]
+            review_root = Path(target.worktree_path or target.cwd)
+            base_sha = _comparison_base(target)
+            review_key = target.conv_id
+            diff_stat, diff_excerpt = _review_target_diff(target)
+        else:
+            review_key = json.dumps([str(review_root), sorted(conv.conv_id for conv in targets), sorted(paths)])
+            sections = [(conv.conv_id, *_review_target_diff(conv)) for conv in targets]
+            if paths:
+                sections.append(("Repository files", *review_files(review_root, paths, None)))
+            diff_stat = "\n\n".join(f"{label}\n{stat}" for label, stat, _ in sections if stat)
+            diff_excerpt = "\n\n".join(f"{label}\n{diff}" for label, _, diff in sections if diff)
+    elif files is not None:
         if not files:
             raise ValueError("files must contain at least one review path.")
         baseline = (store.repo_root / baseline_dir).resolve() if baseline_dir is not None else None
@@ -1157,16 +1191,17 @@ def review_diff(
     else:
         if baseline_dir is not None:
             raise ValueError("baseline_dir requires files.")
-        ignored_outputs = ignored_existing_paths(review_root, target_conv.block_paths) if target_conv else []
-        diff_stat, diff_excerpt = capture_git_diff(review_root, base_sha or "HEAD", ignored_outputs=ignored_outputs)
+        diff_stat, diff_excerpt = (
+            _review_target_diff(target_conv) if target_conv else capture_git_diff(review_root)
+        )
     conv_id = f"rev_{uuid.uuid4().hex[:8]}"
     now = utc_now_iso()
     conv = ConversationRecord(
         conv_id=conv_id,
         harness=harness_name,
-        role=norm_role,
         mode="review",
-        cwd=str(review_root),
+        cwd=str((store.scratch_ctx_dir / conv_id).resolve() if cfg.clean_context else review_root),
+        clean_context=cfg.clean_context,
         effort=eff_effort,
         model=eff_model,
         timeout_sec=eff_timeout,
@@ -1188,10 +1223,7 @@ def review_diff(
         return RelayOutcome(conversation=conv, verdict=conv.verdict, revise_count=conv.revise_count)
 
     focus_block = f"\nExtra focus requested by user:\n{focus.strip()}\n" if focus and focus.strip() else ""
-    review_context = (
-        f"Review only these files:\n{diff_stat}\n\n{diff_excerpt}"
-        if files is not None else f"Diff stat:\n{diff_stat}\n\nDiff excerpt:\n```diff\n{diff_excerpt}\n```"
-    )
+    review_context = f"Review only the supplied changes and files:\n{diff_stat}\n\n{diff_excerpt}"
     prompt = (
         "You are an independent read-only code reviewer with zero prior conversation context.\n"
         "Severity calibration:\n"
@@ -1210,6 +1242,12 @@ def review_diff(
     )
 
 
+def _review_target_diff(conv: ConversationRecord) -> tuple[str, str]:
+    cwd = Path(conv.worktree_path or conv.cwd)
+    ignored_outputs = ignored_existing_paths(cwd, conv.block_paths)
+    return capture_git_diff(cwd, _comparison_base(conv) or "HEAD", ignored_outputs=ignored_outputs)
+
+
 def get_worktree_diff(store: TrioStore, conv_id: str) -> tuple[ConversationRecord, str, str]:
     conv = store.get_conversation(conv_id)
     target = Path(conv.worktree_path or conv.cwd)
@@ -1221,22 +1259,20 @@ def get_worktree_diff(store: TrioStore, conv_id: str) -> tuple[ConversationRecor
 
 
 def apply_worktree(
-    store: TrioStore, conv_id: str, *, mode: str = "patch", allow_outside: bool = False,
+    store: TrioStore, conv_id: str, *, allow_outside: bool = False,
     include_ignored: list[str] | None = None, overwrite_ignored: bool = False,
 ) -> dict[str, Any]:
     with store.write_transaction():
         return _apply_worktree(
-            store, conv_id, mode=mode, allow_outside=allow_outside,
+            store, conv_id, allow_outside=allow_outside,
             include_ignored=include_ignored, overwrite_ignored=overwrite_ignored,
         )
 
 
 def _apply_worktree(
-    store: TrioStore, conv_id: str, *, mode: str, allow_outside: bool,
+    store: TrioStore, conv_id: str, *, allow_outside: bool,
     include_ignored: list[str] | None, overwrite_ignored: bool,
 ) -> dict[str, Any]:
-    if mode != "patch":
-        raise ValueError("mode must be 'patch'.")
     conv = refresh_worker_status(store, store.get_conversation(conv_id))
     if conv.mode != "dispatch" or not conv.worktree_path:
         raise ValueError(f"Conversation {conv_id} has no worker worktree.")
@@ -1260,16 +1296,16 @@ def _apply_worktree(
     forbidden = sorted(set(forbidden_write_paths(target, paths)) | set(forbidden_write_paths(source, paths)))
     if forbidden:
         return {
-            "ok": False, "conv_id": conv_id, "mode": mode, "files_touched": [],
+            "ok": False, "conv_id": conv_id, "files_touched": [],
             "error_code": "permission_denied", "error": "Worker patch contains reserved or unsafe paths.",
             "write_set_violations": forbidden, **warnings,
         }
     violations = outside_write_set(target, paths, conv.write_set)
     if violations and not allow_outside:
         return {
-            "ok": False, "conv_id": conv_id, "mode": mode, "files_touched": [],
+            "ok": False, "conv_id": conv_id, "files_touched": [],
             "error_code": "permission_denied", "error": "Worker changed files outside write_set.",
-            "write_set_violations": violations, "hint": "Use allow_outside=True to apply these paths.", **warnings,
+            "write_set_violations": violations, "hint": "Use trio apply --allow-outside to apply these paths.", **warnings,
         }
     patch_hash = hashlib.sha256(patch).hexdigest()
     if selected_set.intersection(ignored_outputs):
@@ -1279,7 +1315,7 @@ def _apply_worktree(
         touched = apply_worker_patch(source, patch, paths)
     except (OSError, RuntimeError, ValueError) as exc:
         return {
-            "ok": False, "conv_id": conv_id, "mode": mode, "files_touched": [],
+            "ok": False, "conv_id": conv_id, "files_touched": [],
             "error_code": "operation_failed", "error": str(exc), "write_set_violations": violations, **warnings,
         }
     report = {}
@@ -1293,10 +1329,10 @@ def _apply_worktree(
     if conv.pending_ignored_paths:
         hint = "Preserve the remaining ignored outputs before cleaning up the worktree."
     else:
-        hint = "Reclaim the worktree with trio_gc (apply=True) or trio_cleanup (force=True)."
+        hint = "Reclaim the worktree with trio gc --apply or trio cleanup --force."
     refused = report.get("refused_total", 0)
     return {
-        "ok": not refused, "conv_id": conv_id, "mode": mode, "files_touched": touched,
+        "ok": not refused, "conv_id": conv_id, "files_touched": touched,
         "write_set_violations": violations[:IGNORED_REPORT_LIMIT] if include_ignored is not None else violations,
         **({"write_set_violations_total": len(violations)}
            if include_ignored is not None and len(violations) > IGNORED_REPORT_LIMIT else {}),

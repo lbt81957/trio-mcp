@@ -8,14 +8,21 @@ import re
 import shutil
 import sqlite3
 import stat
+import subprocess
+import sys
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Thread
 
+from trio_mcp._subprocess import CREATE_NO_WINDOW
+from trio_mcp.adapters.process import SOURCE_ROOT, _terminate_process_group
+from trio_mcp.config import auto_gc_enabled, load_settings
 from trio_mcp.relay import _comparison_base, cleanup_worktree, worktree_unapplied_changes
 from trio_mcp.store import IN_PROGRESS, ConversationRecord, TrioStore
 from trio_mcp.workspace import (
-    _is_link, git_patch, git_run, ignored_existing_paths, remove_legacy_worktree_excludes, remove_read_only, worker_patch,
+    CACHE_PATHSPECS, _file_fingerprint, _is_link, _safe_target, git_patch, git_paths, git_run,
+    ignored_existing_paths, ignored_untracked_paths, remove_legacy_worktree_excludes, remove_read_only, worker_patch,
 )
 
 
@@ -94,6 +101,103 @@ def _matches_applied_patch(
     else:
         return True
     return hashlib.sha256(patch).hexdigest() == conv.applied_patch_hash
+
+
+def start_auto_gc(repo_root: Path) -> None:
+    """Start a bounded housekeeping pass without waiting for it."""
+    def run() -> None:
+        try:
+            if not auto_gc_enabled(load_settings(repo_root)):
+                return
+            code = (
+                f"import sys,tempfile;sys.path.insert(0,{str(SOURCE_ROOT)!r});"
+                "from pathlib import Path;"
+                "from trio_mcp.housekeeping import collect_light_garbage;"
+                "tempfile.tempdir=str(Path(sys.argv[1])/'.trio'/'tmp');"
+                "collect_light_garbage(Path(sys.argv[1]))"
+            )
+            with subprocess.Popen(
+                [sys.executable, "-I", "-c", code, str(repo_root)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW, start_new_session=os.name != "nt",
+            ) as proc:
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    _terminate_process_group(proc)
+        except (OSError, ValueError, RuntimeError):
+            pass
+
+    try:
+        Thread(target=run).start()
+    except RuntimeError:
+        pass
+
+
+def collect_light_garbage(repo_root: Path) -> None:
+    store = TrioStore(repo_root, read_only=True)
+    for path in (store.trio_dir, store.db_path, store.tmp_dir, store.worktrees_dir):
+        if _is_link(path) or path.resolve() != path:
+            return
+    conversations = store.list_conversations(limit=-1)
+    writer = TrioStore(repo_root)
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=1)).timestamp()
+    for conv in conversations:
+        if conv.status in IN_PROGRESS:
+            continue
+        path = store.tmp_dir / conv.conv_id
+        if path.parent == store.tmp_dir and path.is_dir() and path.resolve() == path and not _is_link(path):
+            try:
+                with writer.write_transaction():
+                    if writer.get_conversation(conv.conv_id).status not in IN_PROGRESS:
+                        shutil.rmtree(path, onerror=remove_read_only)
+            except (KeyError, OSError, RuntimeError):
+                pass
+
+        if not (conv.worktree_path and conv.applied_at and conv.applied_patch_hash and not conv.cleaned):
+            continue
+        try:
+            if datetime.fromisoformat(conv.applied_at).timestamp() >= cutoff:
+                continue
+            with writer.write_transaction():
+                _reclaim_applied_worktree(writer, conv, cutoff)
+        except (KeyError, OSError, RuntimeError, ValueError):
+            pass
+
+
+def _reclaim_applied_worktree(store: TrioStore, candidate: ConversationRecord, cutoff: float) -> None:
+    path = Path(candidate.cwd)
+    branch = f"trio/{path.name}"
+    if path.parent != store.worktrees_dir or path.resolve() != path or _is_link(path):
+        return
+    group = store.conversations_at_worktree(str(path))
+    if any(conv.status in IN_PROGRESS or conv.pending_ignored_paths for conv in group):
+        return
+    conv = next((conv for conv in group if conv.conv_id == candidate.conv_id), None)
+    if not (
+        conv and conv.worktree_path == str(path) and not conv.cleaned
+        and conv.applied_at and conv.applied_patch_hash and conv.branch_name == branch
+        and datetime.fromisoformat(conv.applied_at).timestamp() < cutoff
+    ):
+        return
+    ref = f"refs/heads/{branch}"
+    sha = git_run(store.repo_root, "rev-parse", "--verify", ref, check=False).stdout.strip()
+    if path.is_dir():
+        if sha and sha != git_run(path, "rev-parse", "HEAD").stdout.strip():
+            return
+        # Patch delivery takes the working copy. Preserve a distinct staged version.
+        staged = git_paths(path, "diff", "--cached", "--name-only", "--no-renames", "--", *CACHE_PATHSPECS)
+        unstaged = git_paths(path, "diff", "--name-only", "--no-renames", "--", *CACHE_PATHSPECS) if staged else []
+        if set(staged).intersection(unstaged):
+            return
+        for relative in ignored_untracked_paths(path):
+            delivered = _file_fingerprint(_safe_target(store.repo_root, relative))
+            source = _file_fingerprint(_safe_target(path, relative))
+            if delivered is None or source is None or delivered[1:] != source[1:]:
+                return
+    blocks = sorted({item for sibling in group for item in sibling.block_paths})
+    if _matches_applied_patch(store, conv, path, ref if sha else None, blocks):
+        cleanup_worktree(store, conv.conv_id, force=True, preserve_age=True)
 
 
 def _session_files(root: Path, *, max_depth: int | None = None):

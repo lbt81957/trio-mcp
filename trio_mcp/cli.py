@@ -20,7 +20,7 @@ from trio_mcp import __version__
 from trio_mcp._subprocess import CREATE_NO_WINDOW
 from trio_mcp.adapters import AgyAdapter, ClaudeAdapter, CodexAdapter
 from trio_mcp.adapters.process import resolve_cli_command
-from trio_mcp.config import load_roles
+from trio_mcp.config import MODES, SUPPORTED_HARNESSES, load_settings, run_defaults
 from trio_mcp.housekeeping import collect_garbage, disk_usage
 from trio_mcp.relay import (
     ACCEPTANCE_FAILED,
@@ -31,6 +31,7 @@ from trio_mcp.relay import (
     get_worktree_diff,
     refresh_worker_status,
     reply_peer,
+    retry_peer,
     review_diff,
     wait_for_conversation,
 )
@@ -65,27 +66,27 @@ def roles(
     repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
     json_out: bool = typer.Option(False, "--json", help="Print JSON output."),
 ) -> None:
-    """Show active role presets after merging user and repo TOML overrides."""
-    active = load_roles(repo.resolve())
+    """Show active defaults for each mode and harness."""
+    settings = load_settings(repo.resolve())
+    active = {
+        mode: {harness: run_defaults(settings, mode, harness) for harness in SUPPORTED_HARNESSES}
+        for mode in MODES
+    }
     if json_out:
-        typer.echo(json.dumps({k: v.model_dump() for k, v in active.items()}, indent=2))
+        typer.echo(json.dumps({
+            mode: {harness: cfg.model_dump() for harness, cfg in presets.items()}
+            for mode, presets in active.items()
+        }, indent=2))
         return
-    table = Table(title="trio-mcp Active Roles")
-    table.add_column("Role", style="bold")
+    table = Table(title="trio-mcp Defaults")
+    table.add_column("Mode", style="bold")
     table.add_column("Harness")
     table.add_column("Effort")
     table.add_column("Clean Ctx")
-    table.add_column("Worktree")
     table.add_column("Timeout")
-    for name, cfg in active.items():
-        table.add_row(
-            name,
-            cfg.harness,
-            cfg.effort or "-",
-            str(cfg.clean_context),
-            str(cfg.use_worktree),
-            f"{cfg.timeout_sec}s",
-        )
+    for mode, presets in active.items():
+        for harness, cfg in presets.items():
+            table.add_row(mode, harness, cfg.effort, str(cfg.clean_context), f"{cfg.timeout_sec}s")
     console.print(table)
 
 
@@ -139,11 +140,11 @@ def doctor(
 @app.command()
 def ask(
     prompt: str = typer.Argument(..., help="Prompt to send to a peer harness."),
-    role: Optional[str] = typer.Option("strategist", "--role", help="Preset role: strategist|architect|reviewer|coder"),
-    to: Optional[str] = typer.Option(None, "--to", help="Explicit harness override: agy|codex|claude"),
+    to: str = typer.Option("codex", "--to", help="Harness: codex, claude, or agy."),
     repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
     effort: Optional[str] = typer.Option(None, "--effort", help="Reasoning effort override."),
     model: Optional[str] = typer.Option(None, "--model", help="Optional model override."),
+    timeout: Optional[int] = typer.Option(None, "--timeout", min=1, help="Worker timeout in seconds."),
     clean: Optional[bool] = typer.Option(None, "--clean/--no-clean", help="Isolate cwd in an empty dir (zero codebase bias)."),
     json_out: bool = typer.Option(False, "--json", help="Print JSON output."),
 ) -> None:
@@ -154,9 +155,9 @@ def ask(
         store,
         prompt=prompt,
         to=to,
-        role=role,
         effort=effort,
         model=model,
+        timeout_sec=timeout,
         clean_context=clean,
     )
     if json_out:
@@ -167,7 +168,7 @@ def ask(
     t = out.turn
     console.print(
         f"[bold]conv_id:[/bold] {c.conv_id}  [bold]harness:[/bold] {c.harness}  "
-        f"[bold]role:[/bold] {c.role or '-'}  [bold]clean_context:[/bold] {c.clean_context}  "
+        f"[bold]clean_context:[/bold] {c.clean_context}  "
         f"[bold]session:[/bold] {c.remote_session_id or '-'}"
     )
     if t and t.ok:
@@ -180,15 +181,21 @@ def ask(
 @app.command()
 def reply(
     conv_id: str = typer.Argument(..., help="Conversation or worker ID (conv_* / wrk_*)."),
-    message: str = typer.Argument(..., help="Follow-up prompt."),
+    message: Optional[str] = typer.Argument(None, help="Follow-up prompt. Omit to retry."),
     repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
     effort: Optional[str] = typer.Option(None, "--effort", help="Reasoning effort override."),
     model: Optional[str] = typer.Option(None, "--model", help="Optional model override."),
+    timeout: Optional[int] = typer.Option(None, "--timeout", min=1, help="Worker timeout in seconds."),
     json_out: bool = typer.Option(False, "--json", help="Print JSON output."),
 ) -> None:
-    """Continue a lossless multi-turn ask or dispatch conversation."""
+    """Continue a conversation or retry an eligible run."""
     store = TrioStore(repo)
-    out = reply_peer(store, conv_id=conv_id, message=message, effort=effort, model=model)
+    if message is None:
+        if effort is not None or model is not None:
+            raise typer.BadParameter("A follow-up message is required to override effort or model.")
+        out = retry_peer(store, conv_id=conv_id, timeout_sec=timeout, background=False)
+    else:
+        out = reply_peer(store, conv_id=conv_id, message=message, effort=effort, model=model, timeout_sec=timeout)
     c = out.conversation
     t = out.turn
     acceptance_failed = c.error_code == ACCEPTANCE_FAILED
@@ -213,12 +220,12 @@ def reply(
 @app.command()
 def dispatch(
     prompt: str = typer.Argument(..., help="Task prompt for isolated worker."),
-    role: Optional[str] = typer.Option("coder", "--role", help="Preset role (default: coder -> codex)."),
-    to: Optional[str] = typer.Option(None, "--to", help="Target harness override."),
+    to: str = typer.Option("codex", "--to", help="Harness: codex, claude, or agy."),
     repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
     worktree: bool = typer.Option(True, "--worktree/--no-worktree", help="Isolate edits in a git worktree."),
     effort: Optional[str] = typer.Option(None, "--effort", help="Reasoning effort override."),
     model: Optional[str] = typer.Option(None, "--model", help="Optional model override."),
+    timeout: Optional[int] = typer.Option(None, "--timeout", min=1, help="Worker timeout in seconds."),
     bg: bool = typer.Option(False, "--bg", help="Run detached in background and return wrk_id immediately."),
     allow_unsandboxed_write: Optional[bool] = typer.Option(
         None, "--allow-unsandboxed-write/--no-allow-unsandboxed-write",
@@ -226,7 +233,7 @@ def dispatch(
     ),
     snapshot: str = typer.Option("head", "--snapshot", help="Start from head or include working changes."),
     write_set: Optional[list[str]] = typer.Option(None, "--write-set", help="Allowed write glob. Repeat to add paths."),
-    write_mode: str = typer.Option("direct", "--write-mode", help="Direct edits or read-only file blocks."),
+    write_mode: Optional[str] = typer.Option(None, "--write-mode", help="Direct edits or read-only file blocks."),
     accept_cmd: Optional[str] = typer.Option(None, "--accept-cmd", help="Host command to run in the worker directory."),
     extra_read_dir: Optional[list[str]] = typer.Option(
         None, "--extra-read-dir", help="Absolute read-only input directory for Claude file tools. Repeat to add paths.",
@@ -240,17 +247,17 @@ def dispatch(
         store,
         prompt=prompt,
         to=to,
-        role=role,
         use_worktree=worktree,
         effort=effort,
         model=model,
+        timeout_sec=timeout,
         background=bg,
         allow_unsandboxed_write=allow_unsandboxed_write,
         snapshot=snapshot,
         write_set=write_set or None,
         write_mode=write_mode,
         accept_cmd=accept_cmd,
-        extra_read_dirs=extra_read_dir,
+        extra_read_dirs=extra_read_dir or None,
     )
     c = out.conversation
     ok = c.status in IN_PROGRESS or (c.status == "done" and c.error_code != ACCEPTANCE_FAILED)
@@ -287,9 +294,9 @@ def review(
     repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
     target: Optional[str] = typer.Option(None, "--target", help="Optional worker conv_id whose worktree diff to review."),
     focus: Optional[str] = typer.Option(None, "--focus", help="Optional review focus."),
-    role: Optional[str] = typer.Option("reviewer", "--role", help="Reviewer preset (default: reviewer -> codex high)."),
-    to: Optional[str] = typer.Option(None, "--to", help="Harness override."),
+    to: str = typer.Option("codex", "--to", help="Harness: codex, claude, or agy."),
     effort: Optional[str] = typer.Option(None, "--effort", help="Effort override."),
+    timeout: Optional[int] = typer.Option(None, "--timeout", min=1, help="Worker timeout in seconds."),
     files: Optional[list[str]] = typer.Option(None, "--file", help="Explicit path to review. Repeat to add paths."),
     baseline_dir: Optional[Path] = typer.Option(None, "--baseline-dir", help="Directory containing earlier copies."),
     json_out: bool = typer.Option(False, "--json", help="Print JSON output."),
@@ -300,10 +307,10 @@ def review(
     out = review_diff(
         store,
         to=to,
-        role=role,
         target_conv_id=target,
         focus=focus,
         effort=effort,
+        timeout_sec=timeout,
         files=files or None,
         baseline_dir=baseline_dir,
     )
@@ -334,7 +341,6 @@ def status(
     table = Table(title="trio-mcp Conversations")
     table.add_column("ID", style="bold")
     table.add_column("Mode")
-    table.add_column("Role")
     table.add_column("Harness")
     table.add_column("Turns")
     table.add_column("Status")
@@ -344,7 +350,6 @@ def status(
         table.add_row(
             c.conv_id,
             c.mode,
-            c.role or "-",
             c.harness,
             str(c.turn_count),
             c.status,
