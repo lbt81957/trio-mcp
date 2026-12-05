@@ -8,13 +8,16 @@ import stat
 import subprocess
 import sys
 import time
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
-from threading import Thread
+from threading import Barrier, Thread
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from mcp.client.session import ClientSession
+from mcp.shared.memory import create_client_server_memory_streams
+from mcp.types import METHOD_NOT_FOUND, ErrorData, ListRootsResult, Root
 from typer.testing import CliRunner
 
 from trio_mcp import acceptance, cli, housekeeping, mcp_server, relay, worker, workspace
@@ -920,19 +923,117 @@ def test_mcp_server_tools_and_structured_errors(store, inline_worker):
 
     repo_path = str(store.repo_root)
     err = mcp_call("trio_status", conv_id="conv_does_not_exist", repo_path=repo_path)
-    assert err["status"] == "failed" and err["error_code"] == "not_found"
+    assert err["status"] == "failed" and err["error_code"] == "not_found" and err["repo"] == repo_path
 
     with patch("trio_mcp.relay.get_adapter", return_value=FakeAdapter(response="MCP_OK")):
         asked = mcp_call("trio_ask", prompt="hi", repo_path=repo_path)
-    assert asked["status"] == "done" and asked["summary"] == "MCP_OK"
+    assert asked["status"] == "done" and asked["summary"] == "MCP_OK" and asked["repo"] == repo_path
 
     listed = mcp_call("trio_status", repo_path=repo_path)
+    assert listed["repo"] == repo_path
     assert [line.split(":", 1)[0] for line in listed["agents"]] == ["codex", "claude", "agy"]
     assert all("web=yes" in line and "ask=" in line and "review=" in line and "dispatch=" in line for line in listed["agents"])
     assert len(listed["conversations"]) == 1
     assert "last_response" not in listed["conversations"][0]
     detail = mcp_call("trio_status", conv_id=asked["conv_id"], repo_path=repo_path, full=True)
-    assert detail["last_response"] == "MCP_OK"
+    assert detail["last_response"] == "MCP_OK" and detail["repo"] == repo_path
+
+
+@asynccontextmanager
+async def connected_mcp_client(list_roots_callback=None):
+    server = mcp._lowlevel_server
+    async with create_client_server_memory_streams() as (client_streams, server_streams):
+        async with asyncio.TaskGroup() as tasks:
+            serving = tasks.create_task(server.run(*server_streams, server.create_initialization_options()))
+            try:
+                async with ClientSession(*client_streams, list_roots_callback=list_roots_callback) as client:
+                    await client.initialize()
+                    yield client
+            finally:
+                serving.cancel()
+
+
+@pytest.mark.parametrize("case", ["omitted", "dot", "unsupported", "error", "timeout", "non_git", "explicit"])
+def test_mcp_workspace_repo(store, tmp_path, monkeypatch, case):
+    cwd = store.repo_root
+    monkeypatch.chdir(cwd)
+    # Test temp directories can sit under the checkout that launched pytest.
+    git_environment = workspace.git_environment
+
+    def fixture_git_environment(*args, **kwargs):
+        return dict(git_environment(*args, **kwargs), GIT_CEILING_DIRECTORIES=str(tmp_path))
+
+    monkeypatch.setattr(workspace, "git_environment", fixture_git_environment)
+    workspace_repo = tmp_path / "workspace repo"
+    workspace_repo.mkdir()
+    git(workspace_repo, "init")
+    workspace_subdir = workspace_repo / "nested folder"
+    workspace_subdir.mkdir()
+    non_git = tmp_path / "non-git"
+    non_git.mkdir()
+    explicit = cwd / "explicit"
+    explicit.mkdir()
+
+    save_running(store, "cwd", os.getpid())
+    save_running(TrioStore(workspace_repo), "workspace", os.getpid())
+    save_running(TrioStore(explicit), "explicit", os.getpid())
+
+    roots_calls = 0
+
+    async def list_roots(_context):
+        nonlocal roots_calls
+        roots_calls += 1
+        if case == "timeout":
+            await asyncio.Event().wait()
+        if case == "error":
+            return ErrorData(code=METHOD_NOT_FOUND, message="Cannot list roots")
+        paths = [non_git] if case == "non_git" else [non_git, workspace_subdir, cwd]
+        return ListRootsResult(roots=[Root(uri=path.as_uri()) for path in paths])
+
+    if case == "timeout":
+        monkeypatch.setattr(mcp_server, "ROOTS_TIMEOUT_SEC", 0.1)
+    args = {"dot": {"repo_path": "."}, "explicit": {"repo_path": "explicit"}}.get(case, {})
+
+    async def call():
+        async with connected_mcp_client(None if case == "unsupported" else list_roots) as client:
+            return await client.call_tool("trio_status", args)
+
+    response = asyncio.run(asyncio.wait_for(call(), timeout=10))
+    assert not response.is_error
+    result = json.loads(response.content[0].text)
+    expected_id = {"omitted": "workspace", "dot": "workspace", "explicit": "explicit"}.get(case, "cwd")
+    assert Path(result["repo"]) == (workspace_repo if expected_id == "workspace" else cwd)
+    assert [row["conv_id"] for row in result["conversations"]] == [expected_id]
+    assert roots_calls == (0 if case in {"unsupported", "explicit"} else 1)
+
+
+def test_mcp_adaptive_waits_overlap(store, monkeypatch):
+    repo_path = str(store.repo_root)
+    running = {name: save_running(store, name, os.getpid()) for name in ("one", "two")}
+    both_waiting = Barrier(2, timeout=5)
+
+    def ask(_store, *, prompt, **_kwargs):
+        return relay.RelayOutcome(conversation=running[prompt])
+
+    def slow_wait(_store, conv_id, wait_sec, *, interval):
+        assert wait_sec == 50
+        both_waiting.wait()
+        return running[conv_id].model_copy(update={"status": "done", "last_response": "Finished"})
+
+    monkeypatch.setattr(mcp_server, "ask_peer", ask)
+    monkeypatch.setattr(mcp_server, "wait_for_conversation", slow_wait)
+
+    async def list_roots(_context):
+        return ListRootsResult(roots=[Root(uri=store.repo_root.as_uri())])
+
+    async def call_both():
+        async with connected_mcp_client(list_roots) as client:
+            return await asyncio.gather(*(client.call_tool("trio_ask", {"prompt": name}) for name in running))
+
+    for name, response in zip(running, asyncio.run(call_both()), strict=True):
+        assert not response.is_error
+        result = json.loads(response.content[0].text)
+        assert (result["conv_id"], result["status"], result["repo"]) == (name, "done", repo_path)
 
 
 @pytest.mark.parametrize("review,final,verdict", [
@@ -1214,6 +1315,43 @@ def test_cli_wait_polls_for_new_state(store, monkeypatch):
     assert intervals == [2, 2]
 
 
+def test_wait_command_uses_bare_arguments_for_simple_paths(tmp_path, monkeypatch):
+    root = Path(tmp_path.anchor) / "trio"
+    python = root / "python.exe"
+    launcher = root / "trio_wait.py"
+    repo = root / "project"
+    monkeypatch.setattr(mcp_server, "__file__", str(root / "trio_mcp" / "mcp_server.py"))
+    monkeypatch.setattr(mcp_server, "sys", SimpleNamespace(executable=str(python)))
+
+    command = mcp_server._wait_command(SimpleNamespace(repo_root=repo), "wrk_wait")
+    assert command == f"{python.as_posix()} {launcher.as_posix()} wrk_wait --repo {repo.as_posix()}"
+
+
+def test_mcp_wait_command_runs_in_bash(store, tmp_path):
+    bash = shutil.which("bash")
+    if os.name == "nt":
+        git_exec_path = Path(git(tmp_path, "--exec-path").stdout.strip())
+        git_bash = git_exec_path.parents[2] / "bin" / "bash.exe"
+        if git_bash.is_file():
+            bash = str(git_bash)
+    if bash is None:
+        pytest.skip("Bash is not installed")
+    probe = subprocess.run([bash, "-c", ":"], capture_output=True, timeout=10, creationflags=CREATE_NO_WINDOW)
+    if probe.returncode:
+        pytest.skip(f"Bash could not start in this environment (exit {probe.returncode})")
+
+    conv = save_running(store, "wrk_wait", os.getpid())
+    status = mcp_call("trio_status", conv_id=conv.conv_id, repo_path=str(store.repo_root))
+    conv.status = "done"
+    store.save_conversation(conv)
+    completed = subprocess.run(
+        [bash, "-c", status["wait_cmd"]], cwd=tmp_path, capture_output=True, text=True,
+        encoding="utf-8", timeout=20, creationflags=CREATE_NO_WINDOW,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert f"conv_id: {conv.conv_id}  harness: codex  status: done" in completed.stdout
+
+
 def test_mcp_background_dispatch_and_reply_return_runnable_wait_command(tmp_path, detached_worker):
     repo = tmp_path / "repo with spaces"
     repo.mkdir()
@@ -1227,10 +1365,10 @@ def test_mcp_background_dispatch_and_reply_return_runnable_wait_command(tmp_path
         conv_id = launch["conv_id"]
         assert worker.run_background_job(repo, conv_id, detached_worker[conv_id], FakeAdapter()) == 0
         wait_cmd = launch["wait_cmd"] + " --json"
-        command = ["powershell", "-NoProfile", "-Command", wait_cmd] if os.name == "nt" else ["sh", "-c", wait_cmd]
+        command = f'cmd.exe /d /s /c "{wait_cmd}"' if os.name == "nt" else ["sh", "-c", wait_cmd]
         completed = subprocess.run(
             command, cwd=tmp_path,
-            capture_output=True, text=True, encoding="utf-8", check=False, creationflags=CREATE_NO_WINDOW,
+            capture_output=True, text=True, encoding="utf-8", timeout=20, creationflags=CREATE_NO_WINDOW,
         )
         assert completed.returncode == 0, completed.stderr
         assert json.loads(completed.stdout)["status"] == "done"
@@ -1868,6 +2006,7 @@ def test_mcp_review_combines_worker_diffs_and_files_and_replies_in_review_mode(s
         second = mcp_call("trio_ask", prompt="Check again", review=["notes.txt", target.conv_id], **repo)
         reply = mcp_call("trio_reply", conv_id=second["conv_id"], message="Reconsider.", **repo)
     assert first["verdict"] == second["verdict"] == reply["verdict"] == "REVISE"
+    assert reply["repo"] == repo["repo_path"]
     assert "human judgment" in second["warnings"][0]
     first_prompt = reviewer.calls[0]["prompt"]
     assert all(text in first_prompt for text in ("Check error handling", "+committed worker edit", "local notes for review"))
@@ -1892,6 +2031,7 @@ def test_worktree_write_set_reports_committed_and_untracked_violations(store):
     assert status["status"] == "done" and status["warnings"] == ["Write-set violations: allowed/bad.txt, tracked.txt"]
     denied = mcp_call("trio_apply", **args)
     assert denied["status"] == "failed" and "allowed/bad.txt, tracked.txt" in denied["warnings"][0]
+    assert denied["repo"] == args["repo_path"]
     assert not (store.repo_root / "allowed").exists()
     applied = relay.apply_worktree(store, conv.conv_id, allow_outside=True)
     assert applied["ok"] and applied["files_touched"] == ["allowed/bad.txt", "allowed/good.md", "tracked.txt"]
@@ -1938,6 +2078,7 @@ def test_in_place_overlap_warns_for_paths_that_do_not_exist(store, inline_worker
     assert len(overlapping.warnings) == 1 and "wrk_active" in overlapping.warnings[0]
     assert "wrk_active" in unscoped["warnings"][0]
     assert not separate.warnings and "warnings" not in isolated
+    assert unscoped["repo"] == isolated["repo"] == repo["repo_path"]
 
 
 @pytest.mark.parametrize("harness", ["claude", "agy"])

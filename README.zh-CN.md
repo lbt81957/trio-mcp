@@ -59,7 +59,7 @@ trio_status("wrk_ab12cd34", wait_sec=30, full=True)
 trio_apply("wrk_ab12cd34", include_ignored=["results/**"])
 ```
 
-默认使用 `codex`，也可以指定 `to="claude"` 或 `to="agy"`。相对路径以 `repo_path` 为准，默认是当前目录。`review` 接受单个任务 ID、文件路径，或两者组成的列表。传 `[]` 可审查整个仓库的 diff。审查返回 `PASS`、`REVISE` 或 `UNKNOWN`。同一目标连续两次收到 `REVISE` 时，trio 会提示交由人工判断。
+默认使用 `codex`，也可以指定 `to="claude"` 或 `to="agy"`。相对路径以 `repo_path` 为准，默认从 MCP 宿主提供的工作区根目录中选取第一个位于 Git 仓库内的目录并定位到仓库顶层，找不到时使用服务器当前目录，响应中的 `repo` 会显示仓库的绝对路径。`review` 接受单个任务 ID、文件路径，或两者组成的列表。传 `[]` 可审查整个仓库的 diff。审查返回 `PASS`、`REVISE` 或 `UNKNOWN`。同一目标连续两次收到 `REVISE` 时，trio 会提示交由人工判断。
 
 咨询、派发和续聊默认等待最多 50 秒。任务仍在运行时，可以在后台 shell 运行返回的 `wait_cmd`，也可以调用 `trio_status` 单次等待最多 110 秒。状态默认返回简要摘要，失败或空回复会附近日志。设置 `full=True` 可查看完整回复和 diff 详情。`response_path` 指向保存的 Markdown。
 

@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
-import shlex
+import re
 import sys
 from functools import wraps
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
-from mcp.server.mcpserver import MCPServer
+from anyio import fail_after, from_thread
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.types import Root
 from pydantic import Field
 
 from trio_mcp.adapters.agy import _find_agy_binary
@@ -30,12 +35,15 @@ from trio_mcp.relay import (
     wait_for_conversation,
 )
 from trio_mcp.store import IN_PROGRESS, ConversationRecord, TrioStore
+from trio_mcp.workspace import git_root
 
 mcp = MCPServer("trio-mcp")
 Harness = Literal["codex", "claude", "agy"]
-RepoPath = Annotated[str, Field(description="Original repository path.")]
+RepoPath = Annotated[str, Field(description="Repository path. Defaults to the host workspace root.")]
+ROOTS_TIMEOUT_SEC = 2
 MAX_STATUS_WAIT_SEC = 110
 MAX_RESULT_ITEMS = 30
+_WAIT_QUOTE_ESCAPES = str.maketrans({char: "\\" + char for char in ("\\", '"', "$", "`")})
 
 _ERROR_CODES = {
     KeyError: "not_found",
@@ -50,37 +58,89 @@ def _json(data: dict) -> str:
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
-def _handle_tool_errors(tool):
+async def _list_host_roots(ctx: Context) -> list[Root]:
+    try:
+        session = ctx.request_context.session
+        capabilities = session.client_capabilities
+        if capabilities is not None and capabilities.roots is not None:
+            with fail_after(ROOTS_TIMEOUT_SEC):
+                return (await session.list_roots()).roots
+    except Exception:
+        # Roots are optional, including when the host advertises them but does not answer.
+        pass
+    return []
+
+
+def _find_git_root(path: Path) -> Path | None:
+    try:
+        return git_root(path)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _host_repo(ctx: Context) -> Path | None:
+    # MCPServer runs synchronous tools on AnyIO worker threads.
+    for root in from_thread.run(_list_host_roots, ctx):
+        try:
+            uri = urlsplit(str(root.uri))
+            if uri.scheme != "file":
+                continue
+            uri_path = uri.path
+            if uri.netloc and uri.netloc.lower() != "localhost":
+                if os.name != "nt":
+                    continue
+                uri_path = f"//{uri.netloc}{uri_path}"
+            path = Path(url2pathname(uri_path))
+            if path.is_absolute():
+                repo = _find_git_root(path.parent if path.is_file() else path)
+                if repo is not None:
+                    return repo
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _repo_tool(tool):
+    signature = inspect.signature(tool)
+
     @wraps(tool)
     def wrapped(*args, **kwargs):
+        kwargs = signature.bind(*args, **kwargs).arguments
+        repo_path = kwargs.get("repo_path", ".")
+        ctx = kwargs.pop("ctx", None)
+        repo = Path(repo_path).absolute()
         try:
-            return tool(*args, **kwargs)
+            host_repo = _host_repo(ctx) if repo_path == "." and ctx is not None else None
+            root = host_repo or repo.resolve()
+            repo = host_repo or _find_git_root(root) or root
+            kwargs["repo_path"] = str(root)
+            data = tool(**kwargs)
         except tuple(_ERROR_CODES) as exc:
             code = next(code for kind, code in _ERROR_CODES.items() if isinstance(exc, kind))
             error = str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc)
             data = {"status": "failed", "error_code": code, "error": error}
             if conv_id := kwargs.get("conv_id"):
                 data["conv_id"] = conv_id
-            return _json(data)
+        return _json({"repo": str(repo), **data})
 
-    return wrapped
+    return mcp.tool(structured_output=False)(wrapped)
 
 
 def _get_store(repo_path: str, *, read_only: bool = False) -> TrioStore:
-    root = Path(repo_path).resolve()
+    root = Path(repo_path)
     if not root.is_dir():
         raise ValueError(f"Repository directory does not exist: {root}")
     return TrioStore(root, read_only=read_only)
 
 
 def _wait_command(store: TrioStore, conv_id: str) -> str:
-    # Use the server's own checkout even when the interpreter has an editable install elsewhere.
-    source_root = str(Path(__file__).resolve().parents[1])
-    bootstrap = "import runpy,sys;sys.path.insert(0,sys.argv.pop(1));runpy.run_module('trio_mcp.cli',run_name='__main__')"
-    args = [sys.executable, "-P", "-c", bootstrap, source_root, "wait", conv_id, "--repo", str(store.repo_root)]
-    if os.name == "nt":
-        return "& " + " ".join("'" + arg.replace("'", "''") + "'" for arg in args)
-    return shlex.join(args)
+    launcher = Path(__file__).resolve().parents[1] / "trio_wait.py"
+    args = [Path(sys.executable).as_posix(), launcher.as_posix(), conv_id, "--repo", store.repo_root.as_posix()]
+    # Double quotes handle spaces in Bash and cmd. PowerShell needs & for a quoted executable.
+    return " ".join(
+        arg if re.fullmatch(r"[A-Za-z0-9_./:-]+", arg) else f'"{arg.translate(_WAIT_QUOTE_ESCAPES)}"'
+        for arg in args
+    )
 
 
 def _add_changed_paths(data: dict, paths: list[str], total: int) -> None:
@@ -130,21 +190,22 @@ def _conversation_result(store: TrioStore, conv: ConversationRecord, *, full: bo
     return data
 
 
-def _await_result(store: TrioStore, out: RelayOutcome, wait_sec: int) -> str:
+def _await_result(store: TrioStore, out: RelayOutcome, wait_sec: int) -> dict:
     conv = out.conversation
     if conv.status in IN_PROGRESS and wait_sec > 0:
         conv = wait_for_conversation(store, conv.conv_id, wait_sec, interval=0.2)
-    return _json(_conversation_result(store, conv))
+    return _conversation_result(store, conv)
 
 
-@mcp.tool()
-@_handle_tool_errors
+@_repo_tool
 def trio_ask(
     prompt: Annotated[str, Field(description="Question or review focus.")],
     to: Harness = "codex",
     review: Annotated[str | list[str] | None, Field(description="Worker IDs or file paths to review.")] = None,
     repo_path: RepoPath = ".",
-) -> str:
+    *,
+    ctx: Context | None = None,
+) -> dict:
     """Ask a peer read-only. Use review for a PASS or REVISE verdict."""
     store = _get_store(repo_path)
     wait_sec = sync_wait_seconds(load_settings(store.repo_root))
@@ -156,15 +217,16 @@ def trio_ask(
     return _await_result(store, out, wait_sec)
 
 
-@mcp.tool()
-@_handle_tool_errors
+@_repo_tool
 def trio_dispatch(
     prompt: Annotated[str, Field(description="Coding task.")],
     to: Harness = "codex",
     worktree: Annotated[bool, Field(description="Isolate edits in a worktree.")] = True,
     accept_cmd: Annotated[str | list[str] | None, Field(description="Host check after edits.")] = None,
     repo_path: RepoPath = ".",
-) -> str:
+    *,
+    ctx: Context | None = None,
+) -> dict:
     """Delegate edits from the current checkout. Use wait_cmd or trio_status while it runs."""
     store = _get_store(repo_path)
     wait_sec = sync_wait_seconds(load_settings(store.repo_root))
@@ -175,13 +237,14 @@ def trio_dispatch(
     return _await_result(store, out, wait_sec)
 
 
-@mcp.tool()
-@_handle_tool_errors
+@_repo_tool
 def trio_reply(
     conv_id: str,
     message: Annotated[str | None, Field(description="Follow-up prompt.")] = None,
     repo_path: RepoPath = ".",
-) -> str:
+    *,
+    ctx: Context | None = None,
+) -> dict:
     """Continue in the original mode. Omit message to retry an eligible run in a fresh session."""
     store = _get_store(repo_path)
     wait_sec = sync_wait_seconds(load_settings(store.repo_root))
@@ -195,19 +258,20 @@ def trio_reply(
     return _await_result(store, out, wait_sec)
 
 
-@mcp.tool()
-@_handle_tool_errors
+@_repo_tool
 def trio_status(
     conv_id: str | None = None,
     wait_sec: Annotated[int, Field(description="Wait up to 110 seconds.")] = 0,
     full: Annotated[bool, Field(description="Include the full response and stored diff.")] = False,
     repo_path: RepoPath = ".",
-) -> str:
+    *,
+    ctx: Context | None = None,
+) -> dict:
     """Check a conversation by ID. Omit the ID for recent conversations and available agents."""
     store = _get_store(repo_path, read_only=True)
     if conv_id:
         conv = wait_for_conversation(store, conv_id, min(wait_sec, MAX_STATUS_WAIT_SEC))
-        return _json(_conversation_result(store, conv, full=full))
+        return _conversation_result(store, conv, full=full)
 
     settings = load_settings(store.repo_root)
     agents = []
@@ -219,16 +283,17 @@ def trio_status(
         _conversation_result(store, refresh_worker_status(store, conv), row=True)
         for conv in store.list_conversations(limit=10)
     ]
-    return _json({"conversations": rows, "agents": agents})
+    return {"conversations": rows, "agents": agents}
 
 
-@mcp.tool()
-@_handle_tool_errors
+@_repo_tool
 def trio_apply(
     conv_id: str,
     include_ignored: Annotated[list[str] | None, Field(description="Repo-relative globs for ignored outputs.")] = None,
     repo_path: RepoPath = ".",
-) -> str:
+    *,
+    ctx: Context | None = None,
+) -> dict:
     """Apply a finished worktree patch to the original checkout with conflict checks."""
     store = _get_store(repo_path)
     result = apply_worktree(store, conv_id, include_ignored=include_ignored)
@@ -261,7 +326,7 @@ def trio_apply(
             warnings.append(result["hint"])
     if warnings:
         data["warnings"] = _warnings(warnings)
-    return _json(data)
+    return data
 
 
 def run_mcp_server() -> None:

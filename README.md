@@ -59,7 +59,7 @@ trio_status("wrk_ab12cd34", wait_sec=30, full=True)
 trio_apply("wrk_ab12cd34", include_ignored=["results/**"])
 ```
 
-The default harness is `codex`. Use `to="claude"` or `to="agy"` to choose a peer. Paths are relative to `repo_path`, which defaults to the current directory. Review accepts a single ID or path, a list of IDs and paths, or `[]` for the repository diff. It returns `PASS`, `REVISE` or `UNKNOWN` and advises human review after two consecutive `REVISE` verdicts for the same target.
+The default harness is `codex`. Use `to="claude"` or `to="agy"` to choose a peer. Paths are relative to `repo_path`, which defaults to the Git top level of the first MCP host workspace root inside a repository, falls back to the server's current directory, and is reported as an absolute repository path in `repo`. Review accepts a single ID or path, a list of IDs and paths, or `[]` for the repository diff. It returns `PASS`, `REVISE` or `UNKNOWN` and advises human review after two consecutive `REVISE` verdicts for the same target.
 
 Ask, dispatch and reply wait up to 50 seconds by default. If the worker is still running, use the returned `wait_cmd` in a background shell, or use `trio_status` with a wait of up to 110 seconds. Status normally shows a short summary and includes log tails for failed or empty runs. Use `full=True` for the saved response and diff details. `response_path` points to the saved Markdown.
 

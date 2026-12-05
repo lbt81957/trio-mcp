@@ -10,6 +10,7 @@ readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
 dependencies = [
+  "anyio>=4",
   "typer>=0.12.0",
   "pydantic>=2.7.0",
   "rich>=13.7.0",
@@ -23,6 +24,9 @@ dev = [
 
 [project.scripts]
 trio = "trio_mcp.cli:app"
+
+[tool.setuptools]
+py-modules = ["trio_wait"]
 
 [tool.setuptools.packages.find]
 where = ["."]
