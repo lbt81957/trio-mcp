@@ -117,7 +117,10 @@ class ClaudeAdapter:
                     "--strict-mcp-config", "--disallowedTools", "mcp__*",
                 ])
         else:
-            args.extend(["--permission-mode", "acceptEdits", "--allowedTools", "Bash"])
+            allowed_tools = ["Bash"]
+            if not restricted_tools:
+                allowed_tools.extend(WEB_TOOLS)
+            args.extend(["--permission-mode", "acceptEdits", "--allowedTools", ",".join(allowed_tools)])
             if extra_read_dirs:
                 patterns = [pattern for directory in extra_read_dirs for pattern in _path_permission_patterns(directory)]
                 settings = {"permissions": {

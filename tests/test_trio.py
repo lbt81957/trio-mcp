@@ -758,6 +758,27 @@ def test_claude_read_only_cli_arguments(tmp_path):
     )
 
 
+@pytest.mark.parametrize(
+    ("restricted_tools", "expected_tools"),
+    [(False, "Bash,WebFetch,WebSearch"), (True, "Bash")],
+)
+def test_claude_workspace_write_allowed_tools(tmp_path, restricted_tools, expected_tools):
+    with (
+        patch.object(claude, "resolve_cli_command", side_effect=lambda name, args: ([name, *args], name)),
+        patch.object(
+            claude, "run_cli_subprocess",
+            return_value=ProcessResult(returncode=0, stdout='{"result":"ok"}', stderr="", duration_sec=0),
+        ) as run,
+    ):
+        turn = claude.ClaudeAdapter().run_turn(
+            prompt="Edit this", cwd=tmp_path, sandbox="workspace-write", restricted_tools=restricted_tools,
+            logs_dir=tmp_path, run_id="test",
+        )
+    assert turn.ok
+    argv = run.call_args.kwargs["argv"]
+    assert argv[argv.index("--allowedTools") + 1] == expected_tools
+
+
 def test_claude_dispatch_approves_bash_and_preserves_scoped_reads(store, tmp_path, detached_worker):
     directory = tmp_path / "external inputs"
     directory.mkdir()
@@ -807,7 +828,7 @@ def test_claude_dispatch_approves_bash_and_preserves_scoped_reads(store, tmp_pat
     for call, settings in zip(run.call_args_list, settings_seen, strict=True):
         argv = call.kwargs["argv"]
         assert argv[argv.index("--permission-mode") + 1] == "acceptEdits"
-        assert argv[argv.index("--allowedTools") + 1] == "Bash"
+        assert argv[argv.index("--allowedTools") + 1] == "Bash,WebFetch,WebSearch"
         assert "--add-dir" not in argv
         assert "--tools" not in argv
         assert "--dangerously-skip-permissions" not in argv
