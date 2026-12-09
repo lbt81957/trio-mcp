@@ -5,14 +5,13 @@ from __future__ import annotations
 import json
 import os
 import shutil
-from contextlib import ExitStack
 from pathlib import Path
 
 from trio_mcp.adapters.base import HOST_LIMIT, AdapterHealth, TurnResult, host_limit_error
 from trio_mcp.adapters.process import run_cli_subprocess
 
 
-def _find_agy_binary() -> str | None:
+def find_agy_binary() -> str | None:
     found = shutil.which("agy") or shutil.which("agy.exe")
     if found:
         return found
@@ -71,8 +70,17 @@ def _prepare_read_only_workspace(path: Path) -> Path:
 class AgyAdapter:
     name = "agy"
 
+    def prepare_cwd(self, *, cwd: Path, logs_dir: Path, conv_id: str) -> Path:
+        """Own the persistent read-only scratch directory for this conversation."""
+        root = logs_dir.resolve().parent / "scratch_ctx"
+        path = root / conv_id
+        if path.parent != root or path.resolve() != path:
+            raise RuntimeError(f"Antigravity read-only workspace is not isolated: {path}")
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
     def health_check(self) -> AdapterHealth:
-        bin_path = _find_agy_binary()
+        bin_path = find_agy_binary()
         if not bin_path:
             return AdapterHealth(name=self.name, installed=False, auth_detail="agy binary not found")
 
@@ -110,10 +118,9 @@ class AgyAdapter:
         run_id: str,
         timeout_sec: int = 300,
         extra_env: dict[str, str] | None = None,
-        allow_scratch_writes: bool = False,
     ) -> TurnResult:
         """Run or resume an Antigravity CLI turn without entering plan artifact mode."""
-        bin_path = _find_agy_binary()
+        bin_path = find_agy_binary()
         if not bin_path:
             return TurnResult(
                 adapter_name=self.name,
@@ -134,50 +141,36 @@ class AgyAdapter:
         if session_id:
             args.extend(["--resume", session_id])
 
-        with ExitStack() as resources:
-            launch_cwd = cwd
-            if read_only:
-                launch_cwd = _prepare_read_only_workspace(cwd)
-                prompt += (
-                    "\n\nFor web research, prefer search_web and read_url_content. "
-                    "If a source is inaccessible, report it in your response and continue with available sources."
-                )
-                if allow_scratch_writes:
-                    settings = {"permissions": {"allow": [f"write_file({launch_cwd.as_posix()})"]}}
-                    args.extend(["--settings", json.dumps(settings)])
-                    prompt += (
-                        "\nKeep any temporary research files and download scripts under the current "
-                        f"scratch directory ({launch_cwd.as_posix()})."
-                    )
-            effective_prompt = prompt
-            spill_path = None
-            if len(prompt) > 6000 and cwd.is_dir():
-                scratch_root = logs_dir.resolve().parent / "scratch_ctx"
-                if read_only or ((cwd / ".git").exists() and not cwd.resolve().is_relative_to(scratch_root)):
-                    logs_dir.mkdir(parents=True, exist_ok=True)
-                    spill_path = logs_dir / f"{run_id}.prompt.txt"
-                    spill_path.write_text(prompt, encoding="utf-8")
-                else:
-                    spill_path = cwd / ".trio_prompt.txt"
-                    try:
-                        spill_file = spill_path.open("x", encoding="utf-8")
-                    except FileExistsError:
-                        spill_path = cwd / f".trio_prompt_{run_id}.txt"
-                        spill_file = spill_path.open("x", encoding="utf-8")
-                    resources.callback(spill_path.unlink, missing_ok=True)
-                    with spill_file:
-                        spill_file.write(prompt)
-                effective_prompt = f'Read and follow the full instructions in "{spill_path.resolve()}".'
-
-            res = run_cli_subprocess(
-                argv=[bin_path, f"-p={effective_prompt}", *args],
-                cwd=launch_cwd,
-                timeout_sec=timeout_sec,
-                logs_dir=logs_dir,
-                run_id=run_id,
-                extra_env=extra_env,
-                strip_env_prefixes=("GIT_",) if read_only else (),
+        launch_cwd = cwd
+        if read_only:
+            scratch_root = logs_dir.resolve().parent / "scratch_ctx"
+            if cwd.parent != scratch_root:
+                cwd = self.prepare_cwd(cwd=cwd, logs_dir=logs_dir, conv_id=run_id)
+            launch_cwd = _prepare_read_only_workspace(cwd)
+            extra_env = {**(extra_env or {}), **dict.fromkeys(("TMP", "TEMP", "TMPDIR"), str(launch_cwd))}
+            settings = {"permissions": {"allow": [f"write_file({launch_cwd.as_posix()})"]}}
+            args.extend(["--settings", json.dumps(settings)])
+            prompt += (
+                "\n\nFor web research, prefer search_web and read_url_content. "
+                "If a source is inaccessible, report it in your response and continue with available sources."
+                "\nKeep any temporary research files and download scripts under the current "
+                f"scratch directory ({launch_cwd.as_posix()})."
             )
+        effective_prompt = prompt
+        if len(prompt) > 6000:
+            spill_path = logs_dir / f"{run_id}.prompt.txt"
+            spill_path.write_text(prompt, encoding="utf-8")
+            effective_prompt = f'Read and follow the full instructions in "{spill_path.resolve()}".'
+
+        res = run_cli_subprocess(
+            argv=[bin_path, f"-p={effective_prompt}", *args],
+            cwd=launch_cwd,
+            timeout_sec=timeout_sec,
+            logs_dir=logs_dir,
+            run_id=run_id,
+            extra_env=extra_env,
+            strip_env_prefixes=("GIT_",) if read_only else (),
+        )
 
         payload, parsed_sid, messages = _parse_agy_output(res.stdout)
         denied = [

@@ -9,17 +9,17 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from trio_mcp import delivery
 from trio_mcp.acceptance import ACCEPTANCE_FAILED as ACCEPTANCE_FAILED, acceptance_args
 from trio_mcp.adapters import TurnResult
 from trio_mcp.config import allow_write_default, load_settings, run_defaults, setting_section
 from trio_mcp.delivery import (
-    _check_in_place_retry, _check_write_dispatch, _has_clean_diff, _prepare_dispatch_worktree,
-    _resolve_extra_read_dirs, _worktree_changes,
+    apply_worktree as apply_worktree, cleanup_worktree as cleanup_worktree,
+    check_in_place_retry, check_write_dispatch, has_clean_diff, prepare_dispatch_worktree,
+    resolve_extra_read_dirs, worktree_changes,
 )
 from trio_mcp.review import prepare_review
 from trio_mcp.runner import (
-    _job_stem, _sandbox_for, is_pid_alive, refresh_worker_status, run_conversation,
+    job_stem, sandbox_for, is_pid_alive, refresh_worker_status, run_conversation,
 )
 from trio_mcp.store import IN_PROGRESS, ConversationRecord, TrioStore, reject_legacy_blocks, utc_now_iso
 from trio_mcp.workspace import git_root
@@ -76,16 +76,13 @@ def ask_peer(
     run_id = f"ask_{conv_id}"
 
     store.init_workspace()
-    target_cwd = store.repo_root
-    if harness_name == "agy":
-        target_cwd = (store.scratch_ctx_dir / conv_id).resolve()
 
     now = utc_now_iso()
     conv = ConversationRecord(
         conv_id=conv_id,
         harness=harness_name,
         mode="ask",
-        cwd=str(target_cwd),
+        cwd=str(store.repo_root),
         effort=eff_effort,
         model=eff_model,
         timeout_sec=eff_timeout,
@@ -130,7 +127,7 @@ def dispatch_peer(
         raise ValueError("extra_read_dirs must be a list of directory paths.")
     if allow_unsandboxed_write is None:
         allow_unsandboxed_write = allow_write_default(settings, harness_name)
-    warnings = _check_write_dispatch(harness_name, allow_unsandboxed_write)
+    warnings = check_write_dispatch(harness_name, allow_unsandboxed_write)
     if accept_cmd is None:
         accept_cmd = setting_section(settings, "acceptance").get("cmd")
     if accept_cmd is not None and not acceptance_args(accept_cmd):
@@ -146,7 +143,7 @@ def dispatch_peer(
         if harness_name != "claude":
             raise ValueError("extra_read_dirs is supported for direct Claude dispatch.")
         worker_dir = (store.worktrees_dir / conv_id).resolve() if use_worktree else store.repo_root
-        read_dirs = _resolve_extra_read_dirs(extra_read_dirs, worker_dir)
+        read_dirs = resolve_extra_read_dirs(extra_read_dirs, worker_dir)
 
     store.init_workspace()
     now = utc_now_iso()
@@ -169,18 +166,17 @@ def dispatch_peer(
         updated_at=now,
     )
     if use_worktree and not background:
-        with store.write_transaction():
-            _prepare_dispatch_worktree(store, conv)
+        prepare_dispatch_worktree(store, conv)
     return _run_conversation(
         store, conv, prompt, background=background, run_id=run_id,
-        sandbox=_sandbox_for(conv), mode="dispatch", adapter_override=adapter_override,
+        sandbox=sandbox_for(conv), mode="dispatch", adapter_override=adapter_override,
     )
 
 
 def _check_worktree_retry(
     store: TrioStore, original: ConversationRecord, worktree_path: str, *, refresh_active: bool = True,
 ) -> None:
-    if not _has_clean_diff(original):
+    if not has_clean_diff(original):
         if original.changed_paths or original.diff_stat or original.diff_excerpt or original.diff_status == "changed":
             raise ValueError(f"Cannot retry {original.conv_id} because its saved diff contains changes.")
         raise ValueError(f"Cannot retry {original.conv_id} without a verified clean saved diff.")
@@ -195,7 +191,7 @@ def _check_worktree_retry(
             active = refresh_worker_status(store, active)
         if active.status in IN_PROGRESS and (active.pid is None or is_pid_alive(active.pid)):
             raise RuntimeError(f"Conversation {active.conv_id} is still running in this worktree.")
-    if _worktree_changes(cwd, base):
+    if worktree_changes(cwd, base):
         raise ValueError(f"Cannot retry {original.conv_id} because its worktree has changes relative to its saved base.")
 
 
@@ -206,24 +202,24 @@ def _retry_inputs(
     conv_id = original.conv_id
     empty_done = original.status == "done" and not original.last_response.strip()
     if original.mode == "dispatch" and not original.worktree_path:
-        _check_in_place_retry(original)
+        check_in_place_retry(original)
     if original.status not in {"failed", "timeout"} and not empty_done:
         raise ValueError(f"Conversation {conv_id} must be failed, timed out, or completed without output to retry.")
-    fresh_scratch = original.mode in {"ask", "review"} and original.harness == "agy"
+    fresh_scratch = original.mode in {"ask", "review"} and Path(original.cwd).parent == store.scratch_ctx_dir
     if original.cleaned or (not fresh_scratch and not Path(original.cwd).is_dir()):
         raise RuntimeError(f"Working directory for {conv_id} no longer exists or has been cleaned up: {original.cwd}")
     if original.mode == "dispatch" and original.worktree_path:
         _check_worktree_retry(store, original, original.worktree_path, refresh_active=refresh_active)
     warnings = []
-    if _sandbox_for(original) == "workspace-write":
+    if sandbox_for(original) == "workspace-write":
         allowed = original.allow_unsandboxed_write or allow_write_default(load_settings(store.repo_root), original.harness)
-        warnings.extend(_check_write_dispatch(original.harness, allowed))
+        warnings.extend(check_write_dispatch(original.harness, allowed))
 
     prompt = original.original_prompt
     if prompt is None:
         # Older detached runs kept the original prompt only in the job payload.
         original_run = f"{original.mode}_{conv_id}"
-        job_file = store.logs_dir / f"{_job_stem(original, original_run)}.job.json"
+        job_file = store.logs_dir / f"{job_stem(original, original_run)}.job.json"
         try:
             payload = json.loads(job_file.read_text(encoding="utf-8"))
             if isinstance(payload, dict):
@@ -257,7 +253,7 @@ def retry_peer(
     reject_legacy_blocks(original)
     original = refresh_worker_status(store, original)
     prompt, warnings = _retry_inputs(store, original)
-    fresh_scratch = original.mode in {"ask", "review"} and original.harness == "agy"
+    fresh_scratch = original.mode in {"ask", "review"} and Path(original.cwd).parent == store.scratch_ctx_dir
 
     if original.snapshot_skipped_paths:
         warnings.append(f"Working snapshot skipped untracked files: {', '.join(original.snapshot_skipped_paths)}")
@@ -265,8 +261,7 @@ def retry_peer(
     new_id = f"{prefix}_{uuid.uuid4().hex[:8]}"
     retry_cwd = original.cwd
     if fresh_scratch:
-        scratch = store.scratch_ctx_dir / new_id
-        retry_cwd = str(scratch.resolve())
+        retry_cwd = str(store.repo_root)
     now = utc_now_iso()
     conv = ConversationRecord(
         conv_id=new_id, harness=original.harness, mode=original.mode,
@@ -287,7 +282,7 @@ def retry_peer(
         conv.timeout_sec = run_defaults(load_settings(store.repo_root), conv.mode, conv.harness).timeout_sec
     return _run_conversation(
         store, conv, prompt, background=background, run_id=f"{conv.mode}_{new_id}",
-        sandbox=_sandbox_for(conv),
+        sandbox=sandbox_for(conv),
         mode=conv.mode, adapter_override=adapter_override,
     )
 
@@ -317,7 +312,7 @@ def reply_peer(
     if not conv.resumable:
         raise RuntimeError(f"Conversation {conv_id} is no longer resumable.")
 
-    sandbox = _sandbox_for(conv)
+    sandbox = sandbox_for(conv)
     eff_effort = effort if effort is not None else conv.effort
     eff_model = model if model is not None else conv.model
     eff_timeout = timeout_sec if timeout_sec is not None else conv.timeout_sec
@@ -358,26 +353,3 @@ def review_diff(
         store, conv, prompt, background=background, run_id=f"review_{conv.conv_id}",
         sandbox="read-only", mode="review", adapter_override=adapter_override,
     )
-
-
-def _refresh_worktree_runs(store: TrioStore, conv_id: str) -> None:
-    conv = refresh_worker_status(store, store.get_conversation(conv_id))
-    if conv.worktree_path:
-        for active in store.active_runs_at(conv.worktree_path):
-            refresh_worker_status(store, active)
-
-
-def apply_worktree(
-    store: TrioStore, conv_id: str, *, include_ignored: list[str] | None = None, overwrite_ignored: bool = False,
-) -> dict[str, Any]:
-    with store.write_transaction():
-        _refresh_worktree_runs(store, conv_id)
-        return delivery.apply_worktree(store, conv_id, include_ignored=include_ignored, overwrite_ignored=overwrite_ignored)
-
-
-def cleanup_worktree(
-    store: TrioStore, conv_id: str, *, delete_branch: bool = True, force: bool = False, preserve_age: bool = False,
-) -> dict[str, Any]:
-    with store.write_transaction():
-        _refresh_worktree_runs(store, conv_id)
-        return delivery.cleanup_worktree(store, conv_id, delete_branch=delete_branch, force=force, preserve_age=preserve_age)

@@ -82,7 +82,7 @@ def remove_legacy_worktree_excludes(cwd: Path) -> None:
     # The old writer had no marker. A partial match could be the user's own rules.
     location = git_run(cwd, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude").stdout.rstrip("\r\n")
     exclude = Path(location)
-    if not exclude.is_file() or _is_link(exclude) or exclude.resolve() != exclude:
+    if not exclude.is_file() or is_link(exclude) or exclude.resolve() != exclude:
         return
     with exclude.open("rb") as file:
         existing = file.read()
@@ -135,34 +135,46 @@ def commit_snapshot(
     included = []
     skipped = []
     # Keep small files first so a large file cannot crowd the rest out of the snapshot.
-    entries = sorted(((source / rel).lstat().st_size, rel) for rel in untracked)
-    for size, rel in entries:
-        original, copied = source / rel, target / rel
-        is_link = original.is_symlink()
-        if is_link:
-            link = os.readlink(original)
-            size = len(os.fsencode(link))
-        elif not original.is_file():
-            raise ValueError(f"Cannot snapshot an untracked entry that is not a file or symlink: {rel}")
-        if size > remaining:
+    entries = []
+    for rel in untracked:
+        try:
+            entries.append(((source / rel).lstat().st_size, rel))
+        except FileNotFoundError:
             skipped.append(rel)
-            continue
-        copied.parent.mkdir(parents=True, exist_ok=True)
-        if is_link:
-            copied.symlink_to(link, target_is_directory=original.is_dir())
-        else:
-            size = 0
-            with original.open("rb") as src, copied.open("xb") as dst:
-                while chunk := src.read(1024 * 1024):
-                    size += len(chunk)
-                    if size > remaining:
-                        break
-                    dst.write(chunk)
+    for size, rel in sorted(entries):
+        original, copied = source / rel, target / rel
+        try:
+            link_entry = original.is_symlink()
+            if link_entry:
+                link = os.readlink(original)
+                size = len(os.fsencode(link))
+            elif not original.is_file():
+                # is_file also returns False when a temporary file disappears.
+                original.lstat()
+                raise ValueError(f"Cannot snapshot an untracked entry that is not a file or symlink: {rel}")
             if size > remaining:
-                copied.unlink()
                 skipped.append(rel)
                 continue
-            shutil.copymode(original, copied)
+            copied.parent.mkdir(parents=True, exist_ok=True)
+            if link_entry:
+                copied.symlink_to(link, target_is_directory=original.is_dir())
+            else:
+                size = 0
+                with original.open("rb") as src, copied.open("xb") as dst:
+                    while chunk := src.read(1024 * 1024):
+                        size += len(chunk)
+                        if size > remaining:
+                            break
+                        dst.write(chunk)
+                if size > remaining:
+                    copied.unlink()
+                    skipped.append(rel)
+                    continue
+                shutil.copymode(original, copied)
+        except FileNotFoundError:
+            copied.unlink(missing_ok=True)
+            skipped.append(rel)
+            continue
         remaining -= size
         included.append(rel)
     _add_paths(target, included)
@@ -247,8 +259,8 @@ def apply_worker_patch(cwd: Path, patch: bytes, paths: list[str]) -> list[str]:
         backups = {}
         expected = {}
         for rel in paths:
-            target = _safe_target(cwd, rel)
-            expected[rel] = _file_fingerprint(target)
+            target = safe_target(cwd, rel)
+            expected[rel] = file_fingerprint(target)
             if expected[rel] is not None:
                 backup = scratch / f"backup-{len(backups)}"
                 shutil.copy2(target, backup)
@@ -284,7 +296,7 @@ def apply_worker_patch(cwd: Path, patch: bytes, paths: list[str]) -> list[str]:
                 _preserve_untouched_lines(cwd, rel, before, after, backups[rel], replacement)
         with _file_transaction() as (rollback, conflicts):
             for rel in sorted(touched, key=lambda path: path in installs):
-                target = _safe_target(cwd, rel)
+                target = safe_target(cwd, rel)
 
                 def verify(rel=rel):
                     _require_file_state(cwd, rel, expected[rel], f"Caller changed {rel} during patch delivery.")
@@ -365,7 +377,7 @@ def _make_parents(cwd: Path, target: Path, rollback: ExitStack, conflicts: set[s
 
 def _remove_directory(cwd: Path, relative: str, conflicts: set[str]) -> None:
     try:
-        _safe_target(cwd, relative).rmdir()
+        safe_target(cwd, relative).rmdir()
     except FileNotFoundError:
         pass
     except (OSError, ValueError, RuntimeError):
@@ -374,7 +386,7 @@ def _remove_directory(cwd: Path, relative: str, conflicts: set[str]) -> None:
 
 def _restore_directory(cwd: Path, relative: str, mode: int, conflicts: set[str]) -> None:
     try:
-        _safe_target(cwd, relative).mkdir(mode)
+        safe_target(cwd, relative).mkdir(mode)
     except (OSError, ValueError, RuntimeError):
         conflicts.add(relative)
 
@@ -383,13 +395,13 @@ def _remove_empty_tree(cwd: Path, target: Path, rollback: ExitStack, conflicts: 
     directories = [target.relative_to(cwd).as_posix()]
     # Check entries before descent. Windows junctions are not always listed as symlinks.
     for relative in directories:
-        directory = _safe_target(cwd, relative)
+        directory = safe_target(cwd, relative)
         for entry in directory.iterdir():
-            if _is_link(entry) or not entry.is_dir():
+            if is_link(entry) or not entry.is_dir():
                 raise RuntimeError(f"Cannot replace a nonempty directory: {target}")
             directories.append(entry.relative_to(cwd).as_posix())
     for relative in reversed(directories):
-        directory = _safe_target(cwd, relative)
+        directory = safe_target(cwd, relative)
         mode = stat.S_IMODE(directory.stat().st_mode)
         directory.rmdir()
         rollback.callback(_restore_directory, cwd, relative, mode, conflicts)
@@ -407,9 +419,9 @@ def _restore_file(
 
     def verify():
         try:
-            _safe_target(cwd, relative)
+            safe_target(cwd, relative)
             initial = target.lstat()
-            if written is not None and _file_fingerprint(target) == written:
+            if written is not None and file_fingerprint(target) == written:
                 final = target.lstat()
                 # An editor can replace the directory entry while the old file is being hashed.
                 if os.path.samestat(initial, final) and (
@@ -436,7 +448,7 @@ def _restore_file(
         conflicts.add(relative)
 
 
-def _is_link(path: Path) -> bool:
+def is_link(path: Path) -> bool:
     try:
         info = path.lstat()
     except (FileNotFoundError, NotADirectoryError):
@@ -460,12 +472,12 @@ def _repo_relative(path: str, *, glob: bool = False) -> str:
     return normalized
 
 
-def _safe_target(cwd: Path, relative: str) -> Path:
+def safe_target(cwd: Path, relative: str) -> Path:
     if _repo_relative(relative) != relative:
         raise ValueError(f"Expected a canonical repository path: {relative!r}")
     target = cwd / relative
     parents = (path for path in reversed(target.parents) if path != cwd and path.is_relative_to(cwd))
-    if any(_is_link(path) for path in parents) or _is_link(target) or target.resolve() != target:
+    if any(is_link(path) for path in parents) or is_link(target) or target.resolve() != target:
         raise ValueError(f"Path crosses a link or changes its normalized destination: {relative}")
     return target
 
@@ -474,7 +486,7 @@ def forbidden_write_paths(cwd: Path, paths: list[str]) -> list[str]:
     forbidden = []
     for path in paths:
         try:
-            _safe_target(cwd, path)
+            safe_target(cwd, path)
         except (ValueError, OSError, RuntimeError):
             forbidden.append(path)
     return forbidden
@@ -511,7 +523,7 @@ def _path_match(left: list[str], right: list[str]) -> bool:
 FileFingerprint = tuple[int, int, str]
 
 
-def _file_fingerprint(path: Path) -> FileFingerprint | None:
+def file_fingerprint(path: Path) -> FileFingerprint | None:
     try:
         info = path.lstat()
         if stat.S_ISLNK(info.st_mode):
@@ -527,7 +539,7 @@ def _file_fingerprint(path: Path) -> FileFingerprint | None:
 
 
 def _require_file_state(cwd: Path, relative: str, expected: FileFingerprint | None, error: str) -> None:
-    if _file_fingerprint(_safe_target(cwd, relative)) != expected:
+    if file_fingerprint(safe_target(cwd, relative)) != expected:
         raise ValueError(error)
 
 
@@ -548,16 +560,16 @@ def matching_ignored_paths(cwd: Path, patterns: list[str]) -> list[str]:
 
 
 def copy_ignored_file(source: Path, cwd: Path, relative: str, *, overwrite: bool) -> bool:
-    original = _safe_target(source, relative)
-    target = _safe_target(cwd, relative)
+    original = safe_target(source, relative)
+    target = safe_target(cwd, relative)
     info = original.stat()
     if not stat.S_ISREG(info.st_mode):
         raise ValueError("Source is not a regular file.")
     if target.exists() and not target.is_file():
         raise ValueError("Destination is not a regular file.")
-    existing = _file_fingerprint(target)
+    existing = file_fingerprint(target)
     if existing is not None:
-        original_state = _file_fingerprint(original)
+        original_state = file_fingerprint(original)
         if original_state is None:
             raise ValueError("Source changed during delivery.")
         if existing[2] == original_state[2]:
@@ -567,7 +579,7 @@ def copy_ignored_file(source: Path, cwd: Path, relative: str, *, overwrite: bool
 
     def verify():
         _require_file_state(cwd, relative, existing, f"Caller changed {relative} during ignored file delivery.")
-        current = _safe_target(source, relative).stat()
+        current = safe_target(source, relative).stat()
         if (current.st_ino, current.st_size, current.st_mtime_ns) != (info.st_ino, info.st_size, info.st_mtime_ns):
             raise ValueError("Source changed during delivery.")
 
@@ -600,10 +612,10 @@ def file_fingerprints(cwd: Path) -> dict[str, FileFingerprint]:
         parents = [p for p in target.parents if p != cwd and p.is_relative_to(cwd)]
         for parent in parents:
             if parent not in linked_directories:
-                linked_directories[parent] = _is_link(parent)
+                linked_directories[parent] = is_link(parent)
         if any(linked_directories[p] for p in parents):
             continue
-        fingerprint = _file_fingerprint(target)
+        fingerprint = file_fingerprint(target)
         if fingerprint is not None:
             fingerprints[rel] = fingerprint
     return fingerprints
@@ -686,7 +698,7 @@ def _replace_file(
                 pending.chmod(stat.S_IMODE(mode))
             if times is not None:
                 os.utime(pending, ns=times)
-            fingerprint = _file_fingerprint(pending)
+            fingerprint = file_fingerprint(pending)
             if fingerprint is None:
                 raise OSError(f"Temporary replacement disappeared: {pending}")
             if verify is not None:

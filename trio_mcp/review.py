@@ -7,14 +7,14 @@ import uuid
 from pathlib import Path
 
 from trio_mcp.config import load_settings, run_defaults
-from trio_mcp.delivery import _comparison_base, _diff_excerpt, capture_git_diff
+from trio_mcp.delivery import comparison_base, diff_excerpt as bound_diff, capture_git_diff
 from trio_mcp.store import ConversationRecord, TrioStore, utc_now_iso
 from trio_mcp.workspace import review_files
 
-REVIEW_INSTRUCTION = "End your FINAL message with a first line of exactly PASS or REVISE."
+REVIEW_INSTRUCTION = "Line 1 of your FINAL message MUST be exactly PASS or REVISE."
 
 
-def _parse_review_verdict(text: str) -> str:
+def parse_review_verdict(text: str) -> str:
     lines = text.splitlines()
     first = next((line for line in lines if line.strip()), "")
     match = re.match(r"^\s*\**(PASS|REVISE)\**\b", first)
@@ -53,7 +53,7 @@ def prepare_review(
     if target_conv_id:
         target_conv = store.get_conversation(target_conv_id)
         review_root = Path(target_conv.worktree_path or target_conv.cwd)
-        base_sha = _comparison_base(target_conv)
+        base_sha = comparison_base(target_conv)
 
     store.init_workspace()
     if review:
@@ -66,7 +66,7 @@ def prepare_review(
         if len(targets) == 1 and not paths:
             target = targets[0]
             review_root = Path(target.worktree_path or target.cwd)
-            base_sha = _comparison_base(target)
+            base_sha = comparison_base(target)
             diff_stat, diff_excerpt = _review_target_diff(target)
         else:
             sections = [(conv.conv_id, *_review_target_diff(conv)) for conv in targets]
@@ -87,15 +87,15 @@ def prepare_review(
         diff_stat, diff_excerpt = (
             _review_target_diff(target_conv) if target_conv else capture_git_diff(review_root)
         )
-    diff_stat = _diff_excerpt(diff_stat)
-    diff_excerpt = _diff_excerpt(diff_excerpt, limit=64_000)
+    diff_stat = bound_diff(diff_stat)
+    diff_excerpt = bound_diff(diff_excerpt, limit=64_000)
     conv_id = f"rev_{uuid.uuid4().hex[:8]}"
     now = utc_now_iso()
     conv = ConversationRecord(
         conv_id=conv_id,
         harness=harness_name,
         mode="review",
-        cwd=str((store.scratch_ctx_dir / conv_id).resolve() if harness_name == "agy" else review_root),
+        cwd=str(review_root),
         effort=eff_effort,
         model=eff_model,
         timeout_sec=eff_timeout,
@@ -118,7 +118,7 @@ def prepare_review(
         "Severity calibration:\n"
         "- Return PASS unless there is a concrete bug, logic regression, security/data-loss risk, or broken test/contract.\n"
         "- Do NOT reject for style nits, theoretical edge cases unlikely in practice, or unrequested refactors.\n"
-        "- Line 1 of your reply MUST be exactly PASS or REVISE, followed by concise bullet points with file/line evidence.\n"
+        "- Line 1 of your FINAL message MUST be exactly PASS or REVISE. Follow by concise bullet points with file/line evidence.\n"
         f"{focus_block}\n"
         f"{review_context}"
     )
@@ -129,4 +129,4 @@ def prepare_review(
 
 def _review_target_diff(conv: ConversationRecord) -> tuple[str, str]:
     cwd = Path(conv.worktree_path or conv.cwd)
-    return capture_git_diff(cwd, _comparison_base(conv))
+    return capture_git_diff(cwd, comparison_base(conv))

@@ -15,13 +15,13 @@ from pathlib import Path
 from threading import Thread
 
 from trio_mcp._subprocess import CREATE_NO_WINDOW
-from trio_mcp.adapters.process import SOURCE_ROOT, _terminate_process_group
+from trio_mcp.adapters.process import SOURCE_ROOT, terminate_process_group
 from trio_mcp.config import auto_gc_enabled, load_settings
-from trio_mcp.delivery import _comparison_base, cleanup_worktree, worktree_unapplied_changes
+from trio_mcp.delivery import comparison_base, cleanup_worktree, worktree_unapplied_changes
 from trio_mcp.store import IN_PROGRESS, ConversationRecord, TrioStore
 from trio_mcp.workspace import (
-    CACHE_PATHSPECS, _file_fingerprint, _is_link, _safe_target, git_patch, git_paths, git_run,
-    ignored_untracked_paths, remove_legacy_worktree_excludes, remove_read_only, worker_patch,
+    CACHE_PATHSPECS, file_fingerprint, is_link, safe_target, git_patch, git_paths, git_run,
+    find_git_root, ignored_untracked_paths, remove_legacy_worktree_excludes, remove_read_only, worker_patch,
 )
 
 
@@ -44,11 +44,11 @@ def _disk_bytes(path: Path) -> int:
 def disk_usage(store: TrioStore) -> dict:
     subdirectories = {}
     total = 0
-    if store.trio_dir.is_dir() and not _is_link(store.trio_dir):
+    if store.trio_dir.is_dir() and not is_link(store.trio_dir):
         for child in sorted(store.trio_dir.iterdir()):
             size = _disk_bytes(child)
             total += size
-            if not _is_link(child) and child.is_dir():
+            if not is_link(child) and child.is_dir():
                 subdirectories[child.name] = size
     return {"path": str(store.trio_dir), "subdirectories": subdirectories, "total_bytes": total}
 
@@ -89,9 +89,11 @@ def _matches_applied_patch(
     if not conv.applied_patch_hash:
         return True
     if path.is_dir():
-        patch, _ = worker_patch(path, _comparison_base(conv))
+        if find_git_root(path) != path.resolve():
+            return False
+        patch, _ = worker_patch(path, comparison_base(conv))
     elif branch_ref:
-        patch = git_patch(store.repo_root, _comparison_base(conv), branch_ref)
+        patch = git_patch(store.repo_root, comparison_base(conv), branch_ref)
         if not patch:
             return True
     else:
@@ -120,7 +122,7 @@ def start_auto_gc(repo_root: Path) -> None:
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
-                    _terminate_process_group(proc)
+                    terminate_process_group(proc)
         except (OSError, ValueError, RuntimeError):
             pass
 
@@ -133,7 +135,7 @@ def start_auto_gc(repo_root: Path) -> None:
 def collect_light_garbage(repo_root: Path) -> None:
     store = TrioStore(repo_root, read_only=True)
     for path in (store.trio_dir, store.db_path, store.tmp_dir, store.worktrees_dir):
-        if _is_link(path) or path.resolve() != path:
+        if is_link(path) or path.resolve() != path:
             return
     conversations = store.list_conversations(limit=-1)
     writer = TrioStore(repo_root)
@@ -142,7 +144,7 @@ def collect_light_garbage(repo_root: Path) -> None:
         if conv.status in IN_PROGRESS:
             continue
         path = store.tmp_dir / conv.conv_id
-        if path.parent == store.tmp_dir and path.is_dir() and path.resolve() == path and not _is_link(path):
+        if path.parent == store.tmp_dir and path.is_dir() and path.resolve() == path and not is_link(path):
             try:
                 with writer.write_transaction():
                     if writer.get_conversation(conv.conv_id).status not in IN_PROGRESS:
@@ -155,7 +157,7 @@ def collect_light_garbage(repo_root: Path) -> None:
         try:
             if datetime.fromisoformat(conv.applied_at).timestamp() >= cutoff:
                 continue
-            with writer.write_transaction():
+            with writer.worktree_lock():
                 _reclaim_applied_worktree(writer, conv, cutoff)
         except (KeyError, OSError, RuntimeError, ValueError):
             pass
@@ -164,7 +166,7 @@ def collect_light_garbage(repo_root: Path) -> None:
 def _reclaim_applied_worktree(store: TrioStore, candidate: ConversationRecord, cutoff: float) -> None:
     path = Path(candidate.cwd)
     branch = f"trio/{path.name}"
-    if path.parent != store.worktrees_dir or path.resolve() != path or _is_link(path):
+    if path.parent != store.worktrees_dir or path.resolve() != path or is_link(path):
         return
     group = store.conversations_at_worktree(str(path))
     if any(conv.status in IN_PROGRESS or conv.pending_ignored_paths for conv in group):
@@ -179,6 +181,8 @@ def _reclaim_applied_worktree(store: TrioStore, candidate: ConversationRecord, c
     ref = f"refs/heads/{branch}"
     sha = git_run(store.repo_root, "rev-parse", "--verify", ref, check=False).stdout.strip()
     if path.is_dir():
+        if find_git_root(path) != path.resolve():
+            return
         if sha and sha != git_run(path, "rev-parse", "HEAD").stdout.strip():
             return
         # Patch delivery takes the working copy. Preserve a distinct staged version.
@@ -187,8 +191,8 @@ def _reclaim_applied_worktree(store: TrioStore, candidate: ConversationRecord, c
         if set(staged).intersection(unstaged):
             return
         for relative in ignored_untracked_paths(path):
-            delivered = _file_fingerprint(_safe_target(store.repo_root, relative))
-            source = _file_fingerprint(_safe_target(path, relative))
+            delivered = file_fingerprint(safe_target(store.repo_root, relative))
+            source = file_fingerprint(safe_target(path, relative))
             if delivered is None or source is None or delivered[1:] != source[1:]:
                 return
     if _matches_applied_patch(store, conv, path, ref if sha else None):
@@ -204,13 +208,13 @@ def collect_garbage(
     store = TrioStore(repo, read_only=not apply)
     roots = (store.trio_dir, store.worktrees_dir, store.tmp_dir, store.logs_dir, store.responses_dir, store.scratch_ctx_dir)
     for path in (*roots, store.db_path):
-        if _is_link(path) or path.resolve() != path:
+        if is_link(path) or path.resolve() != path:
             raise ValueError(f"Trio state path resolves outside its expected location: {path}")
 
     if apply:
         git_run(store.repo_root, "rev-parse", "--git-dir")
         before = _disk_bytes(store.db_path) if prune_db else 0
-        with store.write_transaction():
+        with store.worktree_lock():
             categories, errors = _collect(store, older_than_days, include_unapplied, prune_db)
         if prune_db:
             try:
@@ -278,13 +282,13 @@ def _collect(
     for path, group in sorted(groups.items()):
         ids = {conv.conv_id for conv in group}
         existing_branches = {conv.branch_name for conv in group if conv.branch_name in branches}
-        if not (path.exists() or _is_link(path) or path in registered or existing_branches):
+        if not (path.exists() or is_link(path) or path in registered or existing_branches):
             continue
         remaining.update(ids)
         if ids & active_ids or any(cwd.is_relative_to(path) for cwd in active_paths):
             continue
         branch = f"trio/{path.name}"
-        if (path.parent != store.worktrees_dir or path.resolve() != path or _is_link(path)
+        if (path.parent != store.worktrees_dir or path.resolve() != path or is_link(path)
                 or any(conv.branch_name not in {None, branch} for conv in group)):
             errors.append(f"Unexpected recorded worker path or branch: {path}")
             continue
@@ -340,17 +344,34 @@ def _collect(
                 eligible = owners_eligible and not any(cwd.is_relative_to(path) for cwd in active_paths)
             else:
                 eligible = bool(owners) and owners <= old
-            if not eligible or _is_link(path) or not (path.is_dir() if is_directory else path.is_file()):
+            if not eligible or is_link(path) or not (path.is_dir() if is_directory else path.is_file()):
                 remaining.update(owners)
                 continue
             name = path.relative_to(store.repo_root).as_posix()
             try:
                 size = _disk_bytes(path)
                 if not dry_run:
-                    if is_directory:
-                        shutil.rmtree(path, onerror=remove_read_only)
-                    else:
-                        path.unlink(missing_ok=True)
+                    # Runs can start while the Git scan holds only worktree.lock.
+                    # Recheck artifact owners under a short state transaction.
+                    with store.write_transaction():
+                        latest = store.list_conversations(limit=-1)
+                        latest_owners = owners | {
+                            conv.conv_id for conv in latest
+                            if is_directory and path.name in {conv.conv_id, f"agy_{conv.conv_id}"}
+                        }
+                        live = [conv for conv in latest if conv.status in IN_PROGRESS]
+                        live_paths = [Path(cwd) for conv in live for cwd in (conv.cwd, conv.worktree_path) if cwd]
+                        eligible_now = (
+                            not latest_owners.intersection(conv.conv_id for conv in live) if category == "tmp"
+                            else latest_owners <= _old_conversations(latest, older_than_days)
+                        )
+                        if not eligible_now or any(cwd.is_relative_to(path) for cwd in live_paths):
+                            remaining.update(latest_owners)
+                            continue
+                        if is_directory:
+                            shutil.rmtree(path, onerror=remove_read_only)
+                        else:
+                            path.unlink(missing_ok=True)
                 record(category, name, size)
             except (OSError, RuntimeError) as exc:
                 remaining.update(owners)
@@ -365,7 +386,9 @@ def _collect(
     if prune_db:
         expired = sorted(old - remaining)
         if not dry_run and expired:
-            store.delete_conversations(expired)
+            with store.write_transaction():
+                expired = sorted(set(expired) & _old_conversations(store.list_conversations(limit=-1), older_than_days))
+                store.delete_conversations(expired)
         for conv_id in expired:
             # SQLite only exposes the physical savings after VACUUM.
             record("database", conv_id, 0)

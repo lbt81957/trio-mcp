@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shlex
+import sqlite3
 import sys
 from functools import wraps
 from pathlib import Path
@@ -19,7 +20,7 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import Root
 from pydantic import Field
 
-from trio_mcp.adapters.agy import _find_agy_binary
+from trio_mcp.adapters.agy import find_agy_binary
 from trio_mcp.adapters.process import resolve_cli_command
 from trio_mcp.config import MODES, SUPPORTED_HARNESSES, load_settings, run_defaults, sync_wait_seconds
 from trio_mcp.relay import (
@@ -39,7 +40,7 @@ from trio_mcp.workspace import canonical_repo, find_git_root as _find_git_root
 
 mcp = MCPServer("trio-mcp")
 Harness = Literal["codex", "claude", "agy"]
-RepoPath = Annotated[str, Field(description="Repository path. Defaults to the host workspace root.")]
+RepoPath = Annotated[str, Field(description="Repository path; defaults to host workspace.")]
 ROOTS_TIMEOUT_SEC = 2
 MAX_STATUS_WAIT_SEC = 110
 MAX_RESULT_ITEMS = 30
@@ -50,6 +51,7 @@ _ERROR_CODES = {
     PermissionError: "permission_denied",
     RuntimeError: "operation_failed",
     OSError: "operation_failed",
+    sqlite3.Error: "operation_failed",
 }
 
 
@@ -206,13 +208,18 @@ def _conversation_result(store: TrioStore, conv: ConversationRecord, *, full: bo
     if running:
         summary = (
             f"Still running ({conv.harness}). Run wait_cmd in a background shell or call "
-            "trio_status(wait_sec=110) before ending your turn."
+            "trio_status(wait_sec=45) before ending your turn."
         )
         if conv.status == "queued" and conv.snapshot and not conv.worktree_path:
             summary = f"Preparing worktree and {conv.snapshot} snapshot. {summary}"
+    summary_limit = 600 if full else 1500
+    if not full and (len(summary) > summary_limit or (not running and len(conv.diff_stat) > 2400)):
+        data["truncated"] = True
+        if len(conv.last_response) > summary_limit:
+            data["response_chars"] = len(conv.last_response)
     fields = {
         "error_code": conv.error_code, "error": conv.error, "verdict": conv.verdict,
-        "summary": summary[:600],
+        "summary": summary[:summary_limit],
         "diff_stat": conv.diff_stat if full else conv.diff_stat[:2400] if not running else "",
         "warnings": _warnings(conv.warnings),
     }
@@ -231,11 +238,17 @@ def _conversation_result(store: TrioStore, conv: ConversationRecord, *, full: bo
         data.update(wait_cmd=_wait_command(store, conv.conv_id), cancel_cmd=_cancel_command(store, conv.conv_id))
         data["command_shell"] = "powershell" if os.name == "nt" else "sh"
     else:
+        if (
+            conv.mode == "dispatch" and conv.worktree_path and not conv.applied_at
+            and conv.status == "done" and conv.error_code is None and conv.diff_status == "changed"
+        ):
+            data["next"] = "trio_apply"
         if conv.resumable:
             data["resumable"] = True
         if retry_eligible(store, conv):
             data["retryable"] = True
-    if full or (not running and (conv.status in {"failed", "timeout"} or not conv.last_response.strip())):
+    clean_success = conv.status == "done" and conv.last_response.strip() and conv.error_code is None
+    if (full and not clean_success) or (not running and (conv.status in {"failed", "timeout"} or not conv.last_response.strip())):
         tail = read_log_tail(store, conv, 20)
         if tail:
             data["log_tail"] = "\n".join(tail.splitlines()[-20:])[-4000:]
@@ -270,7 +283,7 @@ def _await_result(store: TrioStore, out: RelayOutcome, wait_sec: int, ctx: Conte
 def trio_ask(
     prompt: Annotated[str, Field(description="Question or review focus.")],
     to: Harness = "codex",
-    review: Annotated[str | list[str] | None, Field(description="Worker IDs or file paths to review.")] = None,
+    review: Annotated[str | list[str] | None, Field(description="Worker IDs, file paths, or [] for repo diff.")] = None,
     repo_path: RepoPath = ".",
     *,
     ctx: Context | None = None,
@@ -346,9 +359,10 @@ def trio_status(
     settings = load_settings(store.repo_root)
     agents = []
     for harness in SUPPORTED_HARNESSES:
-        installed = _find_agy_binary() if harness == "agy" else resolve_cli_command(harness, [])[1]
+        installed = find_agy_binary() if harness == "agy" else resolve_cli_command(harness, [])[1]
         efforts = " ".join(f"{mode}={run_defaults(settings, mode, harness).effort or 'default'}" for mode in MODES)
-        agents.append(f"{harness}: {'available' if installed else 'missing'}, web=yes, {efforts}")
+        isolation = " (ask runs in isolated scratch dir)" if harness == "agy" else ""
+        agents.append(f"{harness}: {'available' if installed else 'missing'}{isolation}, {efforts}")
     rows = [
         _conversation_result(store, refresh_worker_status(store, conv), row=True)
         for conv in store.list_conversations(limit=10)

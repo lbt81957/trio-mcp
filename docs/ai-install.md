@@ -58,6 +58,13 @@
 ### Step 6 — Check the Host Tool Timeout
 Ask, dispatch and reply wait up to 50 seconds by default. For hosts with a shorter timeout, set `sync_wait_sec` in trio's TOML. For hosts that use long status waits, give the tool call enough time for the requested wait (up to 110 seconds).
 
+For Codex, use `trio_status(wait_sec=45)` to stay within its default 60-second `tool_timeout_sec`. Longer status waits remain available up to 110 seconds. To allow them, optionally set this in Codex's `config.toml`:
+
+```toml
+[mcp_servers.trio]
+tool_timeout_sec = 180
+```
+
 Configuration is layered from `~/.trio-mcp/roles.toml` and `<repo>/.trio/roles.toml`. Optional `model`, `effort`, and `timeout_sec` settings live under `[ask.<harness>]`, `[review.<harness>]`, or `[dispatch.<harness>]`. Omit `effort` to use the native CLI default. Use `trio roles` to inspect defaults.
 
 ### Step 7 — Smoke Test Peer Relay
@@ -70,7 +77,7 @@ Configuration is layered from `~/.trio-mcp/roles.toml` and `<repo>/.trio/roles.t
 
 ### Step 8 — Reload & Verify Tool Discovery
 - **ACTION**: Reload the host or open a new chat, then inspect its loaded tools for all five [MCP tools](../README.md#mcp-tools).
-- **RUN THROUGH THE HOST'S MCP TOOLS**: Call `trio_status(repo_path="<repo-path>")`, then `trio_ask(prompt="Reply with exactly TRIO_SMOKE_OK", to="<healthy-peer>", repo_path="<repo-path>")`. If queued or running, use `wait_cmd` in the indicated `command_shell` or poll `trio_status(conv_id="<id>", wait_sec=110, repo_path="<repo-path>")` until terminal. Use `cancel_cmd` in the same shell, or `trio cancel ID --repo <repo-path>`, to stop the run.
+- **RUN THROUGH THE HOST'S MCP TOOLS**: Call `trio_status(repo_path="<repo-path>")`, then `trio_ask(prompt="Reply with exactly TRIO_SMOKE_OK", to="<healthy-peer>", repo_path="<repo-path>")`. If queued or running, use `wait_cmd` in the indicated `command_shell` or poll `trio_status(conv_id="<id>", wait_sec=45, repo_path="<repo-path>")` until terminal (use `wait_sec=45` for Codex with its default timeout). Use `cancel_cmd` in the same shell, or `trio cancel ID --repo <repo-path>`, to stop the run.
 - **EXPECT**: Status reports the intended repository and available agents; the ask completes with `status="done"` and `summary` (or `last_response` from `full=true` status) containing `TRIO_SMOKE_OK`.
 - **IF FAIL**: Missing tools, connection errors, or a failed smoke test -> **STOP** and report the host error. The Step 7 CLI smoke test alone does not verify host registration or tool loading.
 
@@ -102,5 +109,5 @@ Next step        : Ready, or the exact unresolved host/tool error.
 | `agy` fails with auth / `NO_AUTH` | Antigravity IDE not signed in | Sign in via Antigravity IDE; `trio` already strips `ANTIGRAVITY_*` env vars in child processes |
 | `error_code: "permission_denied"` on Windows dispatch | Direct Claude/agy writes were explicitly disabled; their native Windows CLIs have no OS write sandbox | Direct writes are allowed by default with a warning. Check `[dispatch]` and `[dispatch.<harness>]` in `roles.toml`; set `allow_unsandboxed_write = false` to opt out. Use Codex or WSL2 when OS write isolation is required. |
 | Background worker stuck in `running` | Host rebooted or worker killed | Use `trio cancel ID` to stop a live worker. `trio status` shows dead PIDs as `status="failed"` with `orphaned` noted in `error` |
-| `trio cleanup` refuses to delete | Dirty files or unmerged commits ahead of `base_sha` & `HEAD` | Merge or inspect via `trio diff <wrk_id>`, then pass `--force` (`force=true`) to discard |
+| `trio cleanup` refuses to delete | Dirty files or unmerged commits ahead of `base_sha` & `HEAD` | Merge or inspect via `trio diff <wrk_id>`, then pass `--force` to discard |
 | Repository state uses too much disk space | Finished runs and old worktrees remain | Preview local cleanup with `trio gc --repo PATH`, then add `--apply` to execute it |

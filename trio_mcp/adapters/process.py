@@ -135,7 +135,7 @@ def resolve_cli_command(binary_name: str, args: list[str]) -> tuple[list[str], s
     return [found, *args], found
 
 
-def _terminate_process_group(proc: subprocess.Popen) -> None:
+def terminate_process_group(proc: subprocess.Popen) -> None:
     try:
         if os.name == "nt":
             subprocess.run(
@@ -225,7 +225,7 @@ def run_cli_subprocess(
                     rc = proc.wait(timeout=timeout_sec)
                 except subprocess.TimeoutExpired:
                     timed_out = True
-                    _terminate_process_group(proc)
+                    terminate_process_group(proc)
                     stderr = f"[trio-mcp] Process timed out after {timeout_sec}s"
                     try:
                         proc.wait(timeout=5)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import inspect
 import logging
 import os
 import shutil
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -21,12 +23,12 @@ from trio_mcp.adapters.base import HOST_LIMIT, host_limit_error
 from trio_mcp.adapters.process import ORIGINAL_PYTHONPATH, SOURCE_ROOT
 from trio_mcp.config import load_settings, run_defaults
 from trio_mcp.delivery import (
-    IN_PLACE_WARNING, _check_in_place_retry, _dispatch_prompt, _dispatch_file_fingerprints,
-    _finish_dispatch, _has_clean_diff, _in_place_retry_state, _in_place_warnings,
-    _needs_worktree_prep, _remove_preparing_worktree, _surface_acceptance_failure,
+    IN_PLACE_WARNING, check_in_place_retry, dispatch_prompt, dispatch_file_fingerprints,
+    finish_dispatch, has_clean_diff, in_place_retry_state, in_place_warnings,
+    needs_worktree_prep, remove_preparing_worktree, surface_acceptance_failure,
 )
 from trio_mcp.housekeeping import start_auto_gc
-from trio_mcp.review import REVIEW_INSTRUCTION, _parse_review_verdict
+from trio_mcp.review import REVIEW_INSTRUCTION, parse_review_verdict
 from trio_mcp.store import IN_PROGRESS, ConversationRecord, TrioStore, reject_legacy_blocks, utc_now_iso
 from trio_mcp.workspace import remove_read_only
 
@@ -68,7 +70,7 @@ def get_adapter(name: str):
     return mapping[key]
 
 
-def _sandbox_for(conv: ConversationRecord) -> str:
+def sandbox_for(conv: ConversationRecord) -> str:
     return "workspace-write" if conv.mode == "dispatch" else "read-only"
 
 
@@ -98,7 +100,7 @@ def _empty_response_diagnostics(turn: TurnResult) -> str:
     return message
 
 
-def _job_stem(conv: ConversationRecord, run_id: str) -> str:
+def job_stem(conv: ConversationRecord, run_id: str) -> str:
     return conv.conv_id if run_id == f"dispatch_{conv.conv_id}" else run_id
 
 
@@ -108,7 +110,7 @@ def _worker_temp_env(store: TrioStore, conv_id: str) -> dict[str, str]:
     return dict.fromkeys(("TMP", "TEMP", "TMPDIR"), str(path))
 
 
-def _remove_worker_temp(store: TrioStore, conv_id: str) -> None:
+def remove_worker_temp(store: TrioStore, conv_id: str) -> None:
     path = store.tmp_dir / conv_id
     try:
         resolved_root = store.tmp_dir.resolve()
@@ -122,7 +124,7 @@ def _remove_worker_temp(store: TrioStore, conv_id: str) -> None:
         logger.warning("Could not remove worker temporary directory %s: %s", path, exc)
 
 
-def _execute_turn(
+def execute_turn(
     store: TrioStore,
     conv: ConversationRecord,
     prompt: str,
@@ -142,7 +144,7 @@ def _execute_turn(
     if context_file.is_file():
         prompt = f"Repository context (auto-included)\n\n{context_file.read_text(encoding='utf-8')}\n\n{prompt}"
     if conv.mode == "dispatch":
-        prompt = _dispatch_prompt(prompt, conv)
+        prompt = dispatch_prompt(prompt, conv)
     if conv.mode == "review":
         prompt = f"{prompt}\n\n{REVIEW_INSTRUCTION}"
     adapter = adapter_override or get_adapter(conv.harness)
@@ -153,20 +155,17 @@ def _execute_turn(
     before = None
     retry_state = None
     if conv.mode == "dispatch" and not conv.worktree_path:
-        before = _dispatch_file_fingerprints(cwd)
-        retry_state = _in_place_retry_state(cwd)
+        before = dispatch_file_fingerprints(cwd)
+        retry_state = in_place_retry_state(cwd)
     extra_env = {}
     try:
         if use_worker_temp:
             extra_env = {"extra_env": _worker_temp_env(store, conv.conv_id)}
-        if conv.extra_read_dirs and isinstance(adapter, ClaudeAdapter):
+        if conv.extra_read_dirs:
             extra_env["extra_read_dirs"] = conv.extra_read_dirs
-        if (
-            isinstance(adapter, AgyAdapter) and conv.mode != "dispatch"
-            and cwd.parent == store.scratch_ctx_dir and cwd.resolve() == cwd
-        ):
-            extra_env["allow_scratch_writes"] = True
-            extra_env["extra_env"] = dict.fromkeys(("TMP", "TEMP", "TMPDIR"), str(cwd))
+        parameters = inspect.signature(adapter.run_turn).parameters
+        if not any(param.kind == inspect.Parameter.VAR_KEYWORD for param in parameters.values()):
+            extra_env = {key: value for key, value in extra_env.items() if key in parameters}
         turn = adapter.run_turn(
             prompt=prompt,
             cwd=cwd,
@@ -187,13 +186,13 @@ def _execute_turn(
                 turn.raw_error = limit
         if conv.mode == "dispatch":
             try:
-                _finish_dispatch(conv, turn, cwd, before, timeout, store.repo_root, retry_state=retry_state)
+                finish_dispatch(conv, turn, cwd, before, timeout, store.repo_root, retry_state=retry_state)
             except (OSError, RuntimeError) as exc:
                 turn.ok = False
                 turn.raw_error = "\n".join(filter(None, (turn.raw_error, f"Could not collect dispatch results: {exc}")))
     finally:
         if use_worker_temp and not worker:
-            _remove_worker_temp(store, conv.conv_id)
+            remove_worker_temp(store, conv.conv_id)
 
     conv.harness = adapter.name
     if conv.mode == "review":
@@ -205,22 +204,25 @@ def _execute_turn(
                 conv.warnings.append(
                     f"{EMPTY_RESPONSE_UNVERIFIED}. Inspect the checkout for changes.\n{_empty_response_diagnostics(turn)}"
                 )
-            elif conv.mode == "ask" or (conv.worktree_path and _has_clean_diff(conv)):
+            elif conv.mode == "ask" or (conv.worktree_path and has_clean_diff(conv)):
                 turn.ok = False
                 turn.error_code = "empty_response"
                 turn.raw_error = _empty_response_diagnostics(turn)
         apply_turn_result(conv, turn)
-        _surface_acceptance_failure(conv)
+        surface_acceptance_failure(conv)
     if mode == "reply":
         conv.turn_count += 1
     return turn
 
 
-def _start_conversation(store: TrioStore, conv: ConversationRecord, mode: str) -> None:
-    with store.write_transaction():
+def _start_conversation(store: TrioStore, conv: ConversationRecord, mode: str, adapter_override=None) -> None:
+    uses_worktree = conv.worktree_path or Path(conv.cwd).is_relative_to(store.worktrees_dir)
+    with store.worktree_lock() if uses_worktree else nullcontext(), store.write_transaction():
+        if mode != "reply" and conv.mode in {"ask", "review"}:
+            adapter = adapter_override or get_adapter(conv.harness)
+            if prepare_cwd := getattr(adapter, "prepare_cwd", None):
+                conv.cwd = str(prepare_cwd(cwd=Path(conv.cwd), logs_dir=store.logs_dir, conv_id=conv.conv_id))
         cwd = Path(conv.cwd)
-        if mode in {"ask", "review"} and conv.harness == "agy" and cwd == store.scratch_ctx_dir / conv.conv_id:
-            cwd.mkdir(exist_ok=True)
         if not cwd.is_dir():
             raise RuntimeError(f"Working directory for {conv.conv_id} no longer exists: {cwd}")
         if mode == "reply":
@@ -231,12 +233,12 @@ def _start_conversation(store: TrioStore, conv: ConversationRecord, mode: str) -
             conv.applied_patch_hash = latest.applied_patch_hash
             conv.pending_ignored_paths = latest.pending_ignored_paths
         if conv.retry_of and conv.mode == "dispatch" and not conv.worktree_path:
-            _check_in_place_retry(store.get_conversation(conv.retry_of))
-        if conv.mode == "dispatch" and not conv.worktree_path and not _needs_worktree_prep(conv):
+            check_in_place_retry(store.get_conversation(conv.retry_of))
+        if conv.mode == "dispatch" and not conv.worktree_path and not needs_worktree_prep(conv):
             conv.warnings = [warning for warning in conv.warnings if not warning.startswith(IN_PLACE_WARNING)]
             for active in store.active_runs_at(str(store.repo_root)):
                 refresh_worker_status(store, active)
-            conv.warnings.extend(_in_place_warnings(store, conv))
+            conv.warnings.extend(in_place_warnings(store, conv))
         store.save_conversation(conv, start_reply=mode == "reply")
 
 
@@ -276,8 +278,8 @@ def _launch_background_job(
     session_id: str | None = None,
 ) -> ConversationRecord:
     conv_id = conv.conv_id
-    job_stem = _job_stem(conv, run_id)
-    job_file = store.logs_dir / f"{job_stem}.job.json"
+    log_stem = job_stem(conv, run_id)
+    job_file = store.logs_dir / f"{log_stem}.job.json"
     job_payload = {
         "harness": conv.harness,
         "prompt": prompt,
@@ -297,10 +299,11 @@ def _launch_background_job(
     conv.run_id = run_id
     conv.error = conv.error_code = None
     conv.last_summary = f"Queued in background ({conv.harness})..."
-    if _needs_worktree_prep(conv):
+    if needs_worktree_prep(conv):
         conv.last_summary = f"Queued for worktree and {conv.snapshot} snapshot preparation ({conv.harness})..."
     conv.updated_at = utc_now_iso()
     _start_conversation(store, conv, mode)
+    job_payload["cwd"] = conv.cwd
 
     env = os.environ.copy()
     # Run the same checkout as the launcher, including when invoked from a worktree.
@@ -321,7 +324,7 @@ def _launch_background_job(
     try:
         write_job_file(job_file, job_payload)
         env.update(_worker_temp_env(store, conv_id))
-        with (store.logs_dir / f"{job_stem}.worker.log").open("wb") as log_file:
+        with (store.logs_dir / f"{log_stem}.worker.log").open("wb") as log_file:
             log_file.write((conv.last_summary + "\n").encode("utf-8"))
             log_file.flush()
             proc = subprocess.Popen(
@@ -331,7 +334,7 @@ def _launch_background_job(
                 **popen_kwargs,
             )
     except OSError as exc:
-        _remove_worker_temp(store, conv_id)
+        remove_worker_temp(store, conv_id)
         with store.write_transaction():
             if store.fail_running_worker(conv_id, None, f"Could not launch background worker: {exc}"):
                 failed = store.get_conversation(conv_id)
@@ -399,16 +402,16 @@ def refresh_worker_status(store: TrioStore, conv: ConversationRecord) -> Convers
                 changed = store.fail_running_worker(conv.conv_id, conv.pid, error)
                 conv = store.get_conversation(conv.conv_id)
                 if changed and conv.run_id:
-                    job_file = store.logs_dir / f"{_job_stem(conv, conv.run_id)}.job.json"
+                    job_file = store.logs_dir / f"{job_stem(conv, conv.run_id)}.job.json"
                     try:
                         payload = json.loads(job_file.read_text(encoding="utf-8"))
                     except (OSError, ValueError):
                         payload = {}
-                    _remove_worker_temp(store, conv.conv_id)
+                    remove_worker_temp(store, conv.conv_id)
                     finish_background_job(store, conv, job_file, payload if isinstance(payload, dict) else {})
     if conv.status not in IN_PROGRESS:
         # Older rows may only record failure in the nested acceptance result.
-        _surface_acceptance_failure(conv)
+        surface_acceptance_failure(conv)
     return conv
 
 
@@ -494,35 +497,43 @@ def _terminate_process_by_pid(pid: int) -> None:
 
 
 def cancel_conversation(store: TrioStore, conv_id: str) -> ConversationRecord:
-    # Preparation holds a write transaction. Stop it before waiting for that lock.
+    # Stop the process before waiting for its worktree lock. Publish cancellation
+    # in a short transaction so an in-flight preparation cannot restart the run.
     pending = store.get_conversation(conv_id)
-    if pending.status in IN_PROGRESS and pending.pid is not None:
-        _terminate_process_by_pid(pending.pid)
-    with store.write_transaction():
-        conv = store.get_conversation(conv_id)
-        if conv.status not in IN_PROGRESS:
-            raise ValueError(f"Conversation {conv_id} is not in progress ({conv.status}).")
-        if conv.pid is not None and conv.pid != pending.pid:
-            _terminate_process_by_pid(conv.pid)
-        if _needs_worktree_prep(conv):
-            _remove_preparing_worktree(store, conv_id)
-        _remove_worker_temp(store, conv_id)
-        conv.status = "failed"
-        conv.error_code = "cancelled"
-        conv.error = conv.last_summary = conv.last_response = "Cancelled by user"
-        conv.updated_at = utc_now_iso()
-        if conv.mode == "review":
-            conv.verdict = "UNKNOWN"
-        store.write_response(conv)
-        stem = _job_stem(conv, conv.run_id) if conv.run_id else conv_id
-        job_file = store.logs_dir / f"{stem}.job.json"
-        try:
-            payload = json.loads(job_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            payload = {}
-        finish_background_job(store, conv, job_file, payload if isinstance(payload, dict) else {})
-        store.save_conversation(conv)
-        return conv
+    while True:
+        if pending.status in IN_PROGRESS and pending.pid is not None:
+            _terminate_process_by_pid(pending.pid)
+        with store.write_transaction():
+            conv = store.get_conversation(conv_id)
+            if conv.status not in IN_PROGRESS:
+                raise ValueError(f"Conversation {conv_id} is not in progress ({conv.status}).")
+            if conv.run_id != pending.run_id:
+                raise RuntimeError(f"Conversation {conv_id} changed during cancellation; check status first.")
+            if conv.pid != pending.pid:
+                # The launcher published a PID while cancellation was starting.
+                # Stop that process outside SQLite before committing cancellation.
+                pending = conv
+                continue
+            conv.status = "failed"
+            conv.error_code = "cancelled"
+            conv.error = conv.last_summary = conv.last_response = "Cancelled by user"
+            conv.updated_at = utc_now_iso()
+            if conv.mode == "review":
+                conv.verdict = "UNKNOWN"
+            store.save_conversation(conv)
+        break
+    if needs_worktree_prep(conv):
+        remove_preparing_worktree(store, conv_id)
+    remove_worker_temp(store, conv_id)
+    store.write_response(conv)
+    stem = job_stem(conv, conv.run_id) if conv.run_id else conv_id
+    job_file = store.logs_dir / f"{stem}.job.json"
+    try:
+        payload = json.loads(job_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        payload = {}
+    finish_background_job(store, conv, job_file, payload if isinstance(payload, dict) else {})
+    return conv
 
 
 def _db_fingerprint(db_path: Path) -> tuple[int, int, int, int] | None:
@@ -622,38 +633,68 @@ def read_log_tail(store: TrioStore, conv: ConversationRecord, tail_lines: int) -
             try:
                 with path.open("rb") as log_file:
                     size = log_file.seek(0, os.SEEK_END)
-                    log_file.seek(max(0, size - max(16384, tail_lines * 256)))
-                    lines = log_file.read().decode("utf-8", "replace").splitlines()[-tail_lines:]
-                    readable = [_readable_log_line(line) for line in lines]
-                    text = "\n".join(line for line in readable if line)
-                    if text:
-                        tails.append(text)
+                    log_file.seek(max(0, size - max(65536, tail_lines * 1024)))
+                    lines = log_file.read().decode("utf-8", "replace").splitlines()
+                    chunks, delta_buf = [], []
+                    for line in lines:
+                        text, is_delta = _parse_log_line(line)
+                        if not text:
+                            continue
+                        if is_delta:
+                            delta_buf.append(text)
+                        else:
+                            if delta_buf:
+                                chunks.append("".join(delta_buf))
+                                delta_buf.clear()
+                            chunks.append(text)
+                    if delta_buf:
+                        chunks.append("".join(delta_buf))
+                    if chunks:
+                        tails.append("\n".join(chunks))
             except OSError:
                 continue
     return "\n".join("\n".join(tails).splitlines()[-tail_lines:])
 
 
 def _readable_log_line(line: str) -> str:
+    return _parse_log_line(line)[0]
+
+
+def _parse_log_line(line: str) -> tuple[str, bool]:
     try:
         event = json.loads(line)
     except ValueError:
-        return line
+        return line, False
     if not isinstance(event, dict):
-        return line
-    item = event.get("item") or event.get("message") or event
-    if isinstance(item, dict):
-        if isinstance(item.get("text"), str):
-            return item["text"]
-        content = item.get("content")
-        if isinstance(content, list):
-            return "\n".join(part["text"] for part in content if isinstance(part, dict) and isinstance(part.get("text"), str))
-    if isinstance(event.get("delta"), dict):
-        return str(event["delta"].get("text", ""))
-    if event.get("type") in {"error", "turn.failed"}:
-        return str(event.get("error") or event.get("message") or event["type"])
-    if event.get("type"):
-        return str(event["type"])
-    return line[:1000]
+        return line, False
+    kind = event.get("type") or event.get("event")
+    if kind == "stream_event":
+        delta = (event.get("event") or {}).get("delta") or {}
+        return (delta.get("text", ""), True) if delta.get("type") == "text_delta" else ("", False)
+    if kind == "step_update":
+        step = event.get("step_update") or {}
+        return (step.get("text_delta", ""), True) if step.get("step_type") == "agent_response" else ("", False)
+    if kind == "result":
+        result = event.get("result")
+        text = result if isinstance(result, str) else str((result or {}).get("response") or (result or {}).get("error") or "")
+        return text, False
+    if kind in {"error", "turn.failed"}:
+        error = event.get("error") or event.get("message") or kind
+        return (str(error.get("message") or kind) if isinstance(error, dict) else str(error)), False
+    if kind == "assistant":
+        content = (event.get("message") or {}).get("content") or []
+        return "\n".join(part["text"] for part in content if isinstance(part, dict) and isinstance(part.get("text"), str)), False
+    if kind == "item.completed":
+        item = event.get("item") or {}
+        if item.get("type") == "agent_message":
+            return str(item.get("text") or ""), False
+        if item.get("type") == "error":
+            return str(item.get("message") or item.get("text") or "Item failed"), False
+        return "", False
+    if kind == "text_delta":
+        return str(event.get("text") or (event.get("delta") or {}).get("text") or ""), True
+    # Structured events without user-facing text are protocol metadata.
+    return ("" if kind else line[:1000]), False
 
 
 def apply_review_result(conv: ConversationRecord, turn: TurnResult) -> None:
@@ -663,7 +704,7 @@ def apply_review_result(conv: ConversationRecord, turn: TurnResult) -> None:
         turn.error_code = "empty_response"
         turn.raw_error = _empty_response_diagnostics(turn)
     apply_turn_result(conv, turn)
-    verdict = _parse_review_verdict(turn.response_text) if turn.ok and not turn.timed_out else "UNKNOWN"
+    verdict = parse_review_verdict(turn.response_text) if turn.ok and not turn.timed_out else "UNKNOWN"
     conv.verdict = verdict
     conv.last_summary = f"{verdict}: {conv.last_summary[:260]}"
 
@@ -696,11 +737,11 @@ def run_conversation(
     conv.pid = None
     conv.run_id = run_id
     conv.error = conv.error_code = None
-    _start_conversation(store, conv, mode)
+    _start_conversation(store, conv, mode, adapter_override)
     if mode == "dispatch" and adapter_override is None:
         start_auto_gc(store.repo_root)
     try:
-        turn = _execute_turn(
+        turn = execute_turn(
             store, conv, prompt, run_id=run_id, sandbox=sandbox, mode=mode,
             session_id=session_id, adapter_override=adapter_override,
         )

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 import sqlite3
+import time
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -116,6 +119,51 @@ class TrioStore:
         self.read_only = read_only
         self._initialized = False
         self._transaction: ContextVar[sqlite3.Connection | None] = ContextVar("store_transaction", default=None)
+        self._worktree_locked: ContextVar[bool] = ContextVar("worktree_locked", default=False)
+
+    @contextmanager
+    def worktree_lock(self):
+        """Serialize Git preparation and delivery without holding a SQLite write lock.
+
+        When both locks are needed, always take this lock before write_transaction.
+        Nested calls on the same store reuse the current lock.
+        """
+        if self._worktree_locked.get():
+            yield
+            return
+        if self._transaction.get() is not None:
+            raise RuntimeError("Acquire worktree_lock before write_transaction.")
+        self._ensure_initialized()
+        with (self.trio_dir / "worktree.lock").open("a+b") as lock:
+            if os.name == "nt":
+                import msvcrt
+
+                if lock.seek(0, os.SEEK_END) == 0:
+                    lock.write(b"\0")
+                    lock.flush()
+                while True:
+                    lock.seek(0)
+                    try:
+                        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError as exc:
+                        if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                            raise
+                        time.sleep(0.05)
+            else:
+                import fcntl
+
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            token = self._worktree_locked.set(True)
+            try:
+                yield
+            finally:
+                self._worktree_locked.reset(token)
+                if os.name == "nt":
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
     def _connect(self) -> sqlite3.Connection:
         if self.read_only:
@@ -201,6 +249,9 @@ class TrioStore:
     def init_workspace(self) -> None:
         if self.read_only:
             raise RuntimeError("Cannot initialize a read-only store.")
+        if self._cached_workspace():
+            self._initialized = True
+            return
         self.trio_dir.mkdir(parents=True, exist_ok=True)
         try:
             with (self.trio_dir / ".gitignore").open("xb") as ignore_file:
@@ -211,6 +262,13 @@ class TrioStore:
         self.worktrees_dir.mkdir(parents=True, exist_ok=True)
         self.scratch_ctx_dir.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as conn, conn:
+            # A new process or a changed database needs a schema read, not a write
+            # transaction, when another process has already initialized the store.
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(conversations)")}
+            required = (set(ConversationRecord.model_fields) - _DISPATCH_FIELDS - {"write_mode", "accept_cmd"}) | {"dispatch_details"}
+            if required <= columns and conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete":
+                self._remember_initialized()
+                return
             # Rollback journaling allows status readers to take a snapshot without WAL sidecars.
             conn.execute("PRAGMA journal_mode=DELETE")
             conn.executescript(
@@ -256,26 +314,31 @@ class TrioStore:
                 if name not in columns:
                     conn.execute(f"ALTER TABLE conversations ADD COLUMN {name} {kind}")
 
+        self._remember_initialized()
+
+    def _remember_initialized(self) -> None:
         stat = self.db_path.stat()
         _INITIALIZED_DBS[self.db_path] = (stat.st_dev, stat.st_ino, stat.st_ctime_ns)
         _INITIALIZED_DB_CONTENTS[self.db_path] = (stat.st_mtime_ns, stat.st_size)
         self._initialized = True
 
+    def _cached_workspace(self) -> bool:
+        try:
+            stat = self.db_path.stat()
+        except FileNotFoundError:
+            return False
+        return (
+            (stat.st_dev, stat.st_ino, stat.st_ctime_ns) == _INITIALIZED_DBS.get(self.db_path)
+            and (stat.st_mtime_ns, stat.st_size) == _INITIALIZED_DB_CONTENTS.get(self.db_path)
+            and (self.trio_dir / ".gitignore").is_file()
+            and all(path.is_dir() for path in (self.logs_dir, self.worktrees_dir, self.scratch_ctx_dir))
+        )
+
     def _ensure_initialized(self) -> None:
         if not self._initialized:
-            try:
-                stat = self.db_path.stat()
-            except FileNotFoundError:
-                pass
-            else:
-                if (
-                    (stat.st_dev, stat.st_ino, stat.st_ctime_ns) == _INITIALIZED_DBS.get(self.db_path)
-                    and (stat.st_mtime_ns, stat.st_size) == _INITIALIZED_DB_CONTENTS.get(self.db_path)
-                    and (self.trio_dir / ".gitignore").is_file()
-                    and self.logs_dir.is_dir()
-                ):
-                    self._initialized = True
-                    return
+            if self._cached_workspace():
+                self._initialized = True
+                return
             self.init_workspace()
 
     def save_conversation(self, conv: ConversationRecord, *, start_reply: bool = False) -> None:

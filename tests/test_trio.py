@@ -156,7 +156,7 @@ def test_workspace_sets_gitignore_and_keeps_existing_contents(store):
     assert ignore_file.read_bytes() == b"*\n# user comment\n"
 
 
-def test_warm_store_initialization_skips_sqlite_and_explicit_init_still_runs(store):
+def test_warm_store_initialization_and_explicit_init_skip_sqlite(store):
     store.init_workspace()
     with (
         patch.object(TrioStore, "init_workspace", side_effect=AssertionError("redundant setup")),
@@ -169,7 +169,7 @@ def test_warm_store_initialization_skips_sqlite_and_explicit_init_still_runs(sto
 
     with patch.object(store, "_connect", wraps=store._connect) as connect:
         store.init_workspace()
-    assert connect.call_count == 1
+    assert connect.call_count == 0
 
 
 @pytest.mark.parametrize("missing", [".gitignore", "logs"])
@@ -259,6 +259,7 @@ def test_legacy_sqlite_schema_migrates_without_losing_records(store):
 def test_ask_and_reply_reuse_scratch_session_and_persist_overrides(store):
     seen_contents = []
     adapter = FakeAdapter("agy", edit=lambda cwd: seen_contents.append(list(cwd.iterdir())))
+    adapter.prepare_cwd = agy.AgyAdapter().prepare_cwd
     out = relay.ask_peer(
         store, prompt="Suggest ideas", to="agy", model="first-model", effort="low", timeout_sec=48, adapter_override=adapter
     )
@@ -378,7 +379,7 @@ def test_cleanup_protects_worktree_and_branch(store, dirty, committed):
     ],
 )
 def test_parse_review_verdict(response, verdict):
-    assert review._parse_review_verdict(response) == verdict
+    assert review.parse_review_verdict(response) == verdict
 
 
 @pytest.mark.parametrize("harness", ["claude", "agy"])
@@ -420,7 +421,9 @@ def test_worker_and_orphan_pid_detection(store):
         ),
         encoding="utf-8",
     )
-    save_running(store, "wrk_good", pid=os.getpid())
+    good = save_running(store, "wrk_good", pid=os.getpid())
+    good.run_id = "dispatch_wrk_good"
+    store.save_conversation(good)
     assert worker.run_background_job(store.repo_root, "wrk_good", job_file, adapter_override=FakeAdapter()) == 0
     assert store.get_conversation("wrk_good").status == "done"
 
@@ -642,7 +645,7 @@ def test_agy_empty_success_exposes_exit_code_and_both_streams(store, detached_wo
         request.getfixturevalue("inline_worker")
     repo_path = str(store.repo_root)
     with (
-        patch.object(agy, "_find_agy_binary", return_value="agy"),
+        patch.object(agy, "find_agy_binary", return_value="agy"),
         patch.object(agy, "run_cli_subprocess", side_effect=run),
     ):
         asked = mcp_call(
@@ -831,7 +834,7 @@ def test_status_waits_for_completion(store, detached_worker, monkeypatch):
     status = mcp_call("trio_status", conv_id=conv_id, repo_path=repo_path, wait_sec=2, full=True)
     assert clock == 1
     assert status["status"] == "done"
-    assert "DONE " in status["log_tail"]
+    assert "log_tail" not in status
     assert store.get_conversation(conv_id).timeout_sec == 1800
 
 
@@ -1244,7 +1247,7 @@ def test_mcp_server_tool_schema_and_structured_errors(store, inline_worker):
     assert {t.name: set(t.input_schema["properties"]) for t in tools} == expected
     schemas = [{"name": t.name, "description": t.description, "inputSchema": t.input_schema} for t in tools]
     assert sum(len(t.input_schema["properties"]) for t in tools) == 19
-    assert len(json.dumps(schemas)) <= 4000
+    assert len(json.dumps(schemas)) < 3600
     for tool in tools:
         if tool.name in {"trio_ask", "trio_dispatch", "trio_reply"}:
             assert "status is running" in tool.description
@@ -1262,7 +1265,7 @@ def test_mcp_server_tool_schema_and_structured_errors(store, inline_worker):
     listed = mcp_call("trio_status", repo_path=repo_path)
     assert listed["repo"] == repo_path
     assert [line.split(":", 1)[0] for line in listed["agents"]] == ["codex", "claude", "agy"]
-    assert all("web=yes" in line and "ask=" in line and "review=" in line and "dispatch=" in line for line in listed["agents"])
+    assert all("web=yes" not in line and "ask=" in line and "review=" in line and "dispatch=" in line for line in listed["agents"])
     assert len(listed["conversations"]) == 1
     assert "last_response" not in listed["conversations"][0]
     detail = mcp_call("trio_status", conv_id=asked["conv_id"], repo_path=repo_path, full=True)
@@ -1279,7 +1282,7 @@ def test_mcp_running_cue_in_ask_dispatch_and_reply_summaries(store, detached_wor
     replied = mcp_call("trio_reply", conv_id=asked["conv_id"], message="Continue", **repo)
     expected = (
         "Still running (codex). Run wait_cmd in a background shell or call "
-        "trio_status(wait_sec=110) before ending your turn."
+        "trio_status(wait_sec=45) before ending your turn."
     )
     for result in (asked, dispatched, replied):
         assert result["status"] == "running" and result["wait_cmd"]
@@ -1500,7 +1503,7 @@ def test_review_uses_only_final_codex_message(store, inline_worker, review, fina
         result = mcp_call("trio_ask", prompt="Review", review=review, repo_path=str(store.repo_root))
     assert (result["verdict"], result["summary"]) == (verdict, final)
     assert run.call_args.kwargs["stdin_text"].endswith(
-        "End your FINAL message with a first line of exactly PASS or REVISE."
+        "Line 1 of your FINAL message MUST be exactly PASS or REVISE."
     )
     saved = store.get_conversation(result["conv_id"])
     assert saved.verdict == verdict
@@ -1521,7 +1524,7 @@ def test_agy_review_uses_the_final_response_step(store, status, verdict):
     }})
     stdout = "\n".join(json.dumps(event) for event in events)
     with (
-        patch.object(agy, "_find_agy_binary", return_value="agy"),
+        patch.object(agy, "find_agy_binary", return_value="agy"),
         patch.object(agy, "run_cli_subprocess", return_value=ProcessResult(0, stdout, "", 0)),
     ):
         result = relay.review_diff(store, to="agy")
@@ -1575,7 +1578,7 @@ def test_mode_timeouts_on_normal_entry_points(store):
 )
 def test_timeout_persists_emitted_agent_output(store, module, adapter_type, events, expected):
     stdout = "\n".join(json.dumps(event) for event in events) + '\n{"unfinished"'
-    binary = "_find_agy_binary" if module is agy else "resolve_cli_command"
+    binary = "find_agy_binary" if module is agy else "resolve_cli_command"
     with (
         patch.object(module, binary, return_value="agy" if module is agy else (["cli"], "cli")),
         patch.object(module, "run_cli_subprocess", return_value=ProcessResult(-1, stdout, "", 1, timed_out=True)),
@@ -1633,7 +1636,7 @@ def test_status_returns_compact_rows_and_optional_full_response_and_diff(store):
     review = relay.review_diff(store, adapter_override=FakeAdapter(response=text)).conversation
     args = {"repo_path": str(store.repo_root), "conv_id": review.conv_id}
     detail = mcp_call("trio_status", **args)
-    assert detail["summary"] == text[:600] and "last_response" not in detail
+    assert detail["summary"] == text and "last_response" not in detail
     assert detail["diff_stat"] and "diff_excerpt" not in detail
     assert Path(detail["response_path"]) == store.trio_dir / "responses" / f"{review.conv_id}.md"
     assert Path(detail["response_path"]).read_text(encoding="utf-8") == text
@@ -1897,7 +1900,7 @@ def test_worker_temp_cleanup_removes_read_only_git_objects(store):
     blob = objects / "aabbcc"
     blob.write_bytes(b"git object")
     blob.chmod(stat.S_IREAD)
-    runner._remove_worker_temp(store, "wrk_readonly")
+    runner.remove_worker_temp(store, "wrk_readonly")
     assert not (store.tmp_dir / "wrk_readonly").exists()
 
 
@@ -1968,7 +1971,7 @@ def test_harness_limit_notices_are_failed_turns(store, inline_worker, harness, m
         "agy": {"event": "result", "result": {"status": "SUCCESS", "response": message}},
     }[harness]
     module = {"claude": claude, "codex": codex, "agy": agy}[harness]
-    lookup = "_find_agy_binary" if harness == "agy" else "resolve_cli_command"
+    lookup = "find_agy_binary" if harness == "agy" else "resolve_cli_command"
     binary = harness if harness == "agy" else ([harness], harness)
     process = ProcessResult(returncode, json.dumps(event), stderr, 0)
     with patch.object(module, lookup, return_value=binary), patch.object(module, "run_cli_subprocess", return_value=process):
@@ -2130,7 +2133,7 @@ def test_agy_read_only_retry_gets_fresh_scratch_and_permissions(store, detached_
     failed_output = '{"event":"result","result":{"status":"SUCCESS","response":"","conversation_id":"old"}}'
     passed_output = '{"event":"result","result":{"status":"SUCCESS","response":"Done","conversation_id":"new"}}'
     with (
-        patch.object(agy, "_find_agy_binary", return_value="agy"),
+        patch.object(agy, "find_agy_binary", return_value="agy"),
         patch.object(agy, "run_cli_subprocess", side_effect=[
             ProcessResult(0, failed_output, "", 0), ProcessResult(0, passed_output, "", 0),
         ]) as run,
@@ -2548,7 +2551,7 @@ def test_normal_dispatch_and_ask_keep_harness_settings(store, harness):
         event = {"type": "result", "result": "done"}
     else:
         module, adapter = agy, agy.AgyAdapter()
-        binary = patch.object(module, "_find_agy_binary", return_value="agy")
+        binary = patch.object(module, "find_agy_binary", return_value="agy")
         event = {"event": "result", "result": {"status": "SUCCESS", "response": "done"}}
     with (
         binary,
@@ -2743,8 +2746,8 @@ def test_patch_refuses_linked_ancestors(store, monkeypatch):
     repo = store.repo_root
     target = repo / "link"
     target.mkdir()
-    actual_is_link = workspace._is_link
-    monkeypatch.setattr(workspace, "_is_link", lambda path: path == target or actual_is_link(path))
+    actual_is_link = workspace.is_link
+    monkeypatch.setattr(workspace, "is_link", lambda path: path == target or actual_is_link(path))
     assert workspace.forbidden_write_paths(repo, ["link/output.md"]) == ["link/output.md"]
 
     def edit(cwd):
@@ -2820,7 +2823,7 @@ def test_rollback_preserves_concurrent_saves_and_reports_conflicts(store, monkey
         (cwd / deleted.name).unlink()
 
     original_replace = workspace._replace_file
-    original_fingerprint = workspace._file_fingerprint
+    original_fingerprint = workspace.file_fingerprint
     save_on_read = False
 
     def fingerprint_then_save(path):
@@ -2850,7 +2853,7 @@ def test_rollback_preserves_concurrent_saves_and_reports_conflicts(store, monkey
         return written
 
     monkeypatch.setattr(workspace, "_replace_file", save_then_fail)
-    monkeypatch.setattr(workspace, "_file_fingerprint", fingerprint_then_save)
+    monkeypatch.setattr(workspace, "file_fingerprint", fingerprint_then_save)
     conv = relay.dispatch_peer(store, prompt="Edit", adapter_override=FakeAdapter(edit=edit)).conversation
     result = mcp_call("trio_apply", repo_path=str(repo), conv_id=conv.conv_id)
     assert result["status"] == "failed"
@@ -2939,7 +2942,7 @@ def test_mcp_dispatch_defaults_and_write_opt_out(store, inline_worker, monkeypat
 
     lookup = {"repo_path": str(store.repo_root), "conv_id": dispatched["conv_id"]}
     default = mcp_call("trio_status", **lookup)
-    assert len(default["summary"]) == 600 and "tracked.txt" in default["diff_stat"]
+    assert default["summary"] == adapter.response.strip() and "tracked.txt" in default["diff_stat"]
     full = mcp_call("trio_status", **lookup, full=True)
     assert full["last_response"] == adapter.response and "tracked.txt" in full["diff_stat"]
 
@@ -3269,7 +3272,8 @@ def test_background_worktree_and_snapshot_are_prepared_in_worker(store, detached
     create = delivery._create_isolated_worktree
 
     def prepare(preparing_store, *args):
-        assert preparing_store._transaction.get() is not None
+        assert preparing_store._transaction.get() is None
+        assert preparing_store._worktree_locked.get()
         assert preparing_store.get_conversation(conv.conv_id).status == "queued"
         return create(preparing_store, *args)
 
@@ -3297,7 +3301,7 @@ def test_cancel_queued_dispatch_removes_partial_worktree_and_branch(store, detac
     assert not adapter.calls and store.get_conversation(conv.conv_id).error_code == "cancelled"
 
 
-def test_cancel_stops_queued_worker_while_preparation_holds_transaction(store, monkeypatch):
+def test_cancel_stops_queued_worker_while_preparation_holds_worktree_lock(store, monkeypatch):
     helper = (
         "import sys, time\n"
         "from pathlib import Path\n"
@@ -3632,7 +3636,7 @@ def test_removed_blocks_config_is_rejected_before_merging_or_dispatch(store, iso
     ):
         with pytest.raises(ValueError, match='write_mode="blocks" has been removed') as error:
             action()
-        assert "switch explicitly" in str(error.value) and 'write_mode = "direct"' in str(error.value)
+        assert "Remove write_mode" in str(error.value) and 'write_mode = "direct"' not in str(error.value)
     result = CliRunner().invoke(cli.app, ["roles", "--repo", str(store.repo_root)])
     assert isinstance(result.exception, ValueError)
     assert adapter.calls == [] and not store.db_path.exists()
@@ -3744,7 +3748,7 @@ def test_adapters_only_override_effort_when_explicit(tmp_path, harness, effort):
     }[harness]
     with (
         patch.object(module, "run_cli_subprocess", return_value=ProcessResult(0, output, "", 0)) as run,
-        patch.object(module, "_find_agy_binary", return_value="agy", create=True),
+        patch.object(module, "find_agy_binary", return_value="agy", create=True),
         patch.object(module, "resolve_cli_command", side_effect=lambda name, args: ([name, *args], name), create=True),
     ):
         adapter_type().run_turn(prompt="Read", cwd=tmp_path, logs_dir=tmp_path / "logs", run_id="native", effort=effort)
@@ -3783,7 +3787,7 @@ def test_agy_read_only_resume_preserves_scratch_files_and_native_session(store, 
         output = {"event": "result", "result": {"status": "SUCCESS", "response": "PASS", "conversation_id": "native-id"}}
         return ProcessResult(0, json.dumps(output), "", 0)
 
-    with patch.object(agy, "_find_agy_binary", return_value="agy"), patch.object(agy, "run_cli_subprocess", side_effect=run):
+    with patch.object(agy, "find_agy_binary", return_value="agy"), patch.object(agy, "run_cli_subprocess", side_effect=run):
         if mode == "ask":
             first = relay.ask_peer(store, prompt="Research", to="agy")
         else:
@@ -3792,3 +3796,458 @@ def test_agy_read_only_resume_preserves_scratch_files_and_native_session(store, 
     assert resumed.conversation.status == "done" and len(calls) == 2
     assert calls[0]["cwd"] == calls[1]["cwd"]
     assert all(call["strip_env_prefixes"] == ("GIT_",) for call in calls)
+
+
+def test_snapshot_preparation_does_not_block_ask_review_status_or_pid_updates(store, monkeypatch):
+    ready = relay.dispatch_peer(store, prompt="Edit", adapter_override=FakeAdapter(edit=commit_edit)).conversation
+    helper = (
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "from trio_mcp import delivery, worker\n"
+        "from trio_mcp.adapters import TurnResult\n"
+        "create = delivery._create_isolated_worktree\n"
+        "def prepare(*args):\n"
+        " result = create(*args)\n"
+        " root = Path(sys.argv[1]) / '.trio'\n"
+        " (root / 'prep.started').touch()\n"
+        " while not (root / 'prep.release').exists(): time.sleep(0.01)\n"
+        " return result\n"
+        "delivery._create_isolated_worktree = prepare\n"
+        "class Adapter:\n"
+        " name = 'codex'\n"
+        " def run_turn(self, **kwargs): return TurnResult(adapter_name=self.name, ok=True, response_text='Done')\n"
+        "raise SystemExit(worker.run_background_job(Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3]), Adapter()))\n"
+    )
+    processes = []
+    real_popen = subprocess.Popen
+
+    def launch(argv, **kwargs):
+        proc = real_popen([sys.executable, "-c", helper, *argv[-3:]], **kwargs)
+        processes.append(proc)
+        return proc
+
+    monkeypatch.setattr(runner, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": launch}))
+    conv = relay.dispatch_peer(store, prompt="Prepare snapshot", snapshot="working", background=True).conversation
+    completed, acquired = Event(), Event()
+    results, errors = {}, []
+
+    def check_database():
+        try:
+            writer = TrioStore(store.repo_root)
+            results["ask"] = relay.ask_peer(writer, prompt="Quick question", adapter_override=FakeAdapter()).conversation
+            results["review"] = review.prepare_review(TrioStore(store.repo_root))[0]
+            writer.set_worker_pid(conv.conv_id, conv.run_id, conv.pid)
+            results["status"] = mcp_call("trio_status", conv_id=conv.conv_id, repo_path=str(store.repo_root))
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            completed.set()
+
+    def check_worktree_lock():
+        results["applied"] = delivery.apply_worktree(TrioStore(store.repo_root), ready.conv_id)
+        acquired.set()
+
+    checks = []
+    try:
+        deadline = time.monotonic() + 10
+        while not (store.trio_dir / "prep.started").exists() and time.monotonic() < deadline and processes[0].poll() is None:
+            time.sleep(0.02)
+        assert (store.trio_dir / "prep.started").exists(), runner.read_log_tail(store, conv, 20)
+        checks = [Thread(target=check_database), Thread(target=check_worktree_lock)]
+        for check in checks:
+            check.start()
+        assert completed.wait(5), "SQLite operations blocked behind worktree preparation"
+        assert not errors
+        assert results["ask"].status == "done" and results["review"].verdict == "UNKNOWN"
+        assert results["status"]["status"] == "running" and "Preparing worktree" in results["status"]["summary"]
+        assert not acquired.is_set(), "The file lock did not serialize cross-process worktree operations"
+    finally:
+        (store.trio_dir / "prep.release").touch()
+        for check in checks:
+            check.join(timeout=10)
+        try:
+            processes[0].wait(timeout=10)
+        finally:
+            if processes[0].poll() is None:
+                runner._terminate_process_by_pid(processes[0].pid)
+                processes[0].wait(timeout=5)
+    assert acquired.is_set() and processes[0].returncode == 0 and results["applied"]["ok"]
+    final = store.get_conversation(conv.conv_id)
+    assert final.status == "done"
+    assert (Path(final.cwd) / "tracked.txt").read_text(encoding="utf-8") == "baseline\n"
+    assert (store.repo_root / "tracked.txt").read_text(encoding="utf-8") == "committed worker edit\n"
+
+
+@pytest.mark.parametrize("error", [sqlite3.OperationalError, sqlite3.IntegrityError, sqlite3.DatabaseError])
+def test_mcp_sqlite_errors_are_structured(store, error):
+    with patch.object(mcp_server, "_get_store", side_effect=error("database unavailable")):
+        result = mcp_call("trio_status", conv_id="conv_db", repo_path=str(store.repo_root))
+    assert result["status"] == "failed" and result["error_code"] == "operation_failed"
+    assert result["error"] == "database unavailable" and result["conv_id"] == "conv_db"
+
+
+@pytest.mark.parametrize("source", ["last_response", "last_summary", "diff_stat"])
+@pytest.mark.parametrize("over_limit", [False, True])
+def test_compact_status_marks_only_actual_truncation(store, source, over_limit):
+    conv = save_running(store, "conv_truncated")
+    conv.mode, conv.status = "ask", "done"
+    limit = 2400 if source == "diff_stat" else 1500
+    text = "x" * (limit + int(over_limit))
+    setattr(conv, source, text)
+    store.save_conversation(conv)
+    result = mcp_call("trio_status", conv_id=conv.conv_id, repo_path=str(store.repo_root))
+    assert ("truncated" in result) == over_limit
+    if over_limit:
+        assert result["truncated"] is True
+    assert ("response_chars" in result) == (over_limit and source == "last_response")
+    if "response_chars" in result:
+        assert result["response_chars"] == len(text)
+    key = "diff_stat" if source == "diff_stat" else "summary"
+    assert result[key] == text[:limit]
+    for options in ({"full": True}, {"row": True}):
+        detailed = mcp_server._conversation_result(store, conv, **options)
+        assert "truncated" not in detailed and "response_chars" not in detailed
+
+
+@pytest.mark.parametrize("state", ["ready", "applied", "running", "failed", "acceptance_failed", "clean", "in_place", "ask"])
+def test_apply_cue_only_for_finished_unapplied_changed_worktree(store, state):
+    conv = save_running(store, "wrk_apply_cue")
+    conv.status, conv.diff_status = "done", "changed"
+    conv.worktree_path = str(store.worktrees_dir / conv.conv_id)
+    conv.last_response = "Changes ready"
+    if state == "applied":
+        conv.applied_at = utc_now_iso()
+    elif state in {"running", "failed"}:
+        conv.status = state
+    elif state == "acceptance_failed":
+        conv.error_code = "acceptance_failed"
+    elif state == "clean":
+        conv.diff_status = "clean"
+    elif state == "in_place":
+        conv.worktree_path = None
+    elif state == "ask":
+        conv.mode = "ask"
+    for full in (False, True):
+        result = mcp_server._conversation_result(store, conv, full=full)
+        assert result.get("next") == ("trio_apply" if state == "ready" else None)
+    assert "next" not in mcp_server._conversation_result(store, conv, row=True)
+
+
+@pytest.mark.parametrize("event,expected", [
+    ({"type": "stream_event", "event": {"delta": {"type": "text_delta", "text": "Live answer"}}}, "Live answer"),
+    ({"type": "assistant", "message": {"content": [{"type": "text", "text": "Final answer"}]}}, "Final answer"),
+    ({"type": "result", "result": "Claude result"}, "Claude result"),
+    ({"type": "item.completed", "item": {"type": "agent_message", "text": "Codex answer"}}, "Codex answer"),
+    ({"type": "item.completed", "item": {"type": "error", "message": "Item error"}}, "Item error"),
+    ({"type": "turn.failed", "error": {"message": "Turn error"}}, "Turn error"),
+    ({"type": "error", "message": "CLI error"}, "CLI error"),
+    ({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "Agy answer"}}, "Agy answer"),
+    ({"event": "result", "result": {"response": "Agy result"}}, "Agy result"),
+    ({"type": "system", "text": "metadata"}, ""),
+    ({"type": "stream_event", "event": {"delta": {"type": "input_json_delta", "partial_json": "{}"}}}, ""),
+    ({"type": "thread.started"}, ""), ({"type": "item.started"}, ""),
+    ({"type": "turn.started"}, ""), ({"type": "content_block_start"}, ""),
+    ({"type": "message_delta"}, ""), ({"type": "rate_limit_event"}, ""),
+])
+def test_live_log_event_text(event, expected):
+    assert runner._readable_log_line(json.dumps(event)) == expected
+
+
+def test_log_tail_filters_noise_before_selecting_lines_and_full_success_omits_it(store):
+    conv = save_running(store, "conv_live_text")
+    conv.run_id = "ask_conv_live_text"
+    log = store.logs_dir / f"{conv.run_id}.stdout.log"
+    tokens = [
+        {"type": "stream_event", "event": {"delta": {"type": "text_delta", "text": chunk}}}
+        for chunk in ("Useful", " ", "live", " ", "text\nSecond", " ", "line")
+    ]
+    noise = [{"type": "system"}, {"type": "stream_event", "event": {"type": "message_stop"}}] * 100
+    log.write_text("\n".join(map(json.dumps, [*tokens, *noise])), encoding="utf-8")
+    assert runner.read_log_tail(store, conv, 1) == "Second line"
+    assert runner.read_log_tail(store, conv, 2) == "Useful live text\nSecond line"
+    assert mcp_server._conversation_result(store, conv, full=True)["log_tail"] == "Useful live text\nSecond line"
+    conv.status, conv.last_response = "done", "Final answer"
+    assert "log_tail" not in mcp_server._conversation_result(store, conv, full=True)
+    conv.error_code = "acceptance_failed"
+    assert "log_tail" in mcp_server._conversation_result(store, conv, full=True)
+
+
+@pytest.mark.parametrize("ok,timed_out,error_code,run_check", [
+    (False, False, None, False), (True, True, None, False),
+    (True, False, "host_limit", False), (True, False, None, True),
+])
+def test_finish_dispatch_collects_diff_before_acceptance_and_skips_failed_turns(store, ok, timed_out, error_code, run_check):
+    conv = save_running(store, "wrk_accept_skip")
+    conv.accept_cmd = [sys.executable, "-c", "print('check')"]
+    conv.acceptance = AcceptanceResult(cmd=conv.accept_cmd, exit_code=0, tail="stale check")
+    before = workspace.file_fingerprints(store.repo_root)
+    (store.repo_root / "tracked.txt").write_text("worker changes\n", encoding="utf-8")
+    turn = TurnResult(adapter_name="codex", ok=ok, timed_out=timed_out, error_code=error_code)
+
+    def accept(*args):
+        assert conv.diff_status == "changed" and conv.changed_paths == ["tracked.txt"]
+        return AcceptanceResult(cmd=conv.accept_cmd, exit_code=0, tail="checked")
+
+    with patch.object(delivery, "run_acceptance", side_effect=accept) as run:
+        delivery.finish_dispatch(conv, turn, store.repo_root, before, 30, store.repo_root)
+    assert bool(run.call_count) == run_check
+    assert conv.changed_paths == ["tracked.txt"] and conv.diff_status == "changed"
+    assert (conv.acceptance is not None) == run_check
+
+
+@pytest.mark.parametrize("disappears_at", ["lstat", "copy", "copymode"])
+def test_working_snapshot_skips_disappearing_untracked_files(store, monkeypatch, disappears_at):
+    missing = store.repo_root / "temp.txt"
+    missing.write_text("temporary", encoding="utf-8")
+    (store.repo_root / "keep.txt").write_text("keep", encoding="utf-8")
+    if disappears_at == "lstat":
+        original = Path.lstat
+
+        def lstat(path, *args, **kwargs):
+            if path == missing:
+                raise FileNotFoundError(str(path))
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "lstat", lstat)
+    elif disappears_at == "copy":
+        original = Path.open
+
+        def open_file(path, *args, **kwargs):
+            if path == missing and args and args[0] == "rb":
+                path.unlink()
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", open_file)
+    else:
+        original = shutil.copymode
+
+        def copymode(source, target, *args, **kwargs):
+            if source == missing:
+                source.unlink()
+            return original(source, target, *args, **kwargs)
+
+        monkeypatch.setattr(shutil, "copymode", copymode)
+    conv = relay.dispatch_peer(store, prompt="Snapshot", snapshot="working", adapter_override=FakeAdapter()).conversation
+    assert conv.status == "done" and "temp.txt" in conv.snapshot_skipped_paths
+    assert not (Path(conv.cwd) / "temp.txt").exists()
+    assert (Path(conv.cwd) / "keep.txt").read_text(encoding="utf-8") == "keep"
+    assert "temp.txt" not in git(Path(conv.cwd), "ls-files").stdout
+
+
+@pytest.mark.parametrize("target,installed,fails,expected", [
+    ("all", {"codex"}, False, 0), ("all", set(), False, 0),
+    ("claude", set(), False, 1), ("codex", {"codex"}, True, 1),
+    ("all", {"claude", "codex"}, True, 1),
+])
+def test_setup_mcp_skips_optional_missing_clis(store, monkeypatch, target, installed, fails, expected):
+    monkeypatch.setenv("CODEX_HOME", str(Path.home() / ".codex"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(Path.home()))
+    with (
+        patch.object(cli, "_resolve_trio_executable", return_value="trio"),
+        patch.object(cli, "resolve_cli_command", side_effect=lambda name, args: ([name, *args], name) if name in installed else ([], None)),
+        patch.object(cli.subprocess, "run", return_value=SimpleNamespace(returncode=int(fails), stdout="", stderr="registration failed")) as run,
+    ):
+        result = CliRunner().invoke(cli.app, ["setup-mcp", "--target", target, "--apply"])
+    assert result.exit_code == expected
+    if target == "all":
+        assert "antigravity registered" in result.output
+        for missing in {"claude", "codex"} - installed:
+            assert f"SKIPPED {missing}" in result.output
+        if not fails:
+            assert "FAILED" not in result.output
+        assert run.call_count == len(installed)
+    else:
+        assert "FAILED" in result.output
+
+
+def test_setup_mcp_fails_when_no_target_succeeds(isolated_home):
+    ag_path = isolated_home / ".gemini/config/mcp_config.json"
+    ag_path.parent.mkdir(parents=True)
+    ag_path.write_text("[]", encoding="utf-8")
+    with patch.object(cli, "_resolve_trio_executable", return_value="trio"), patch.object(cli, "resolve_cli_command", return_value=([], None)):
+        result = CliRunner().invoke(cli.app, ["setup-mcp", "--target", "all", "--apply"])
+    assert result.exit_code == 1 and "FAILED antigravity" in result.output and "SKIPPED codex" in result.output
+
+
+@pytest.mark.parametrize("error", [RuntimeError("state unavailable"), OSError("state unavailable")])
+@pytest.mark.parametrize("json_out", [False, True])
+def test_cli_wait_handles_state_errors_without_traceback(store, error, json_out):
+    with patch.object(cli, "wait_for_conversation", side_effect=error):
+        result = CliRunner().invoke(cli.app, ["wait", "conv_error", "--repo", str(store.repo_root), *(["--json"] if json_out else [])])
+    assert result.exit_code == 1 and "state unavailable" in result.output
+    assert "Traceback" not in result.output and isinstance(result.exception, SystemExit)
+    if json_out:
+        assert json.loads(result.output) == {"ok": False, "error_code": "operation_failed", "error": "state unavailable"}
+
+
+@pytest.mark.parametrize("operation", ["apply", "cleanup", "gc", "light_gc"])
+def test_partial_worktree_git_metadata_does_not_query_parent_repo(store, monkeypatch, operation):
+    conv = relay.dispatch_peer(store, prompt="Edit", adapter_override=FakeAdapter(edit=commit_edit)).conversation
+    if operation in {"gc", "light_gc"}:
+        relay.apply_worktree(store, conv.conv_id)
+        conv = store.get_conversation(conv.conv_id)
+        conv.applied_at = conv.updated_at = "2000-01-01T00:00:00+00:00"
+        store.save_conversation(conv)
+    path = Path(conv.cwd)
+    (path / ".git").unlink()
+    parent_head = git(store.repo_root, "rev-parse", "HEAD").stdout
+    if operation in {"apply", "cleanup"}:
+        with pytest.raises(RuntimeError, match="no longer a Git root"):
+            (delivery.apply_worktree if operation == "apply" else delivery.cleanup_worktree)(store, conv.conv_id)
+    elif operation == "gc":
+        report = housekeeping.collect_garbage(store.repo_root, apply=True)
+        assert not report["ok"] and "no longer a Git root" in " ".join(report["errors"])
+    else:
+        housekeeping.collect_light_garbage(store.repo_root)
+    assert path.is_dir() and not store.get_conversation(conv.conv_id).cleaned
+    assert git(store.repo_root, "rev-parse", "HEAD").stdout == parent_head
+
+
+def test_worktree_lock_rejects_inverted_lock_order_and_reexports_are_identical(store):
+    store.init_workspace()
+    with store.write_transaction(), pytest.raises(RuntimeError, match="before write_transaction"):
+        with store.worktree_lock():
+            pytest.fail("inverted lock order was accepted")
+    with store.worktree_lock(), store.write_transaction():
+        assert store.list_conversations() == []
+    assert relay.apply_worktree is delivery.apply_worktree
+    assert relay.cleanup_worktree is delivery.cleanup_worktree
+
+
+def test_standard_signature_adapter_does_not_receive_optional_kwargs(store, tmp_path):
+    class StandardAdapter:
+        name = "claude"
+
+        def run_turn(self, *, prompt, cwd, sandbox, session_id, model, effort, logs_dir, run_id, timeout_sec):
+            assert cwd.is_dir() and sandbox == "workspace-write"
+            return TurnResult(adapter_name=self.name, ok=True, response_text="Done")
+
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    out = relay.dispatch_peer(store, prompt="Edit", to="claude", extra_read_dirs=[str(inputs)], use_worktree=True,
+                              adapter_override=StandardAdapter())
+    assert out.conversation.status == "done"
+
+
+def test_gc_rechecks_artifact_owners_when_a_reply_starts_during_git_scan(store, detached_worker, monkeypatch):
+    conv = relay.ask_peer(store, prompt="Ask", adapter_override=FakeAdapter()).conversation
+    scratch = store.scratch_ctx_dir / conv.conv_id
+    scratch.mkdir()
+    conv.cwd, conv.updated_at = str(scratch), "2000-01-01T00:00:00+00:00"
+    store.save_conversation(conv)
+    old_log = store.logs_dir / f"{conv.run_id}.stdout.log"
+    old_log.write_text("retained log", encoding="utf-8")
+    get_worktrees = housekeeping._git_worktrees
+
+    def resume_during_scan(scanning_store):
+        result = get_worktrees(scanning_store)
+        relay.reply_peer(store, conv_id=conv.conv_id, message="Continue", background=True)
+        return result
+
+    monkeypatch.setattr(housekeeping, "_git_worktrees", resume_during_scan)
+    report = housekeeping.collect_garbage(store.repo_root, apply=True, prune_db=True)
+    assert report["ok"] and store.get_conversation(conv.conv_id).status == "queued"
+    assert old_log.is_file() and scratch.is_dir()
+
+
+@pytest.mark.parametrize("extension", [".cmd", ".bat"])
+def test_acceptance_rejects_windows_batch_wrappers_with_clear_error(store, extension):
+    windows = SimpleNamespace(**{**vars(os), "name": "nt"})
+    with patch.object(acceptance, "os", windows), pytest.raises(ValueError, match=r"\.cmd/\.bat batch wrappers are not supported by accept_cmd"):
+        acceptance._host_command([f"check{extension}"], store.repo_root, store.repo_root)
+
+
+@pytest.mark.parametrize("change", ["cancelled", "terminal", "new_run"])
+def test_worker_rechecks_state_after_preparation_and_reclaims_new_worktree(store, detached_worker, monkeypatch, change):
+    conv = relay.dispatch_peer(store, prompt="Prepare", snapshot="working", background=True).conversation
+    prepare = worker.prepare_dispatch_worktree
+
+    def prepare_then_change(preparing_store, preparing_conv):
+        prepare(preparing_store, preparing_conv)
+        with preparing_store.write_transaction():
+            latest = preparing_store.get_conversation(conv.conv_id)
+            if change == "cancelled":
+                latest.status, latest.error_code = "failed", "cancelled"
+            elif change == "terminal":
+                latest.status = "failed"
+            else:
+                latest.run_id = "a_newer_run"
+            preparing_store.save_conversation(latest)
+
+    monkeypatch.setattr(worker, "prepare_dispatch_worktree", prepare_then_change)
+    adapter = FakeAdapter()
+    assert worker.run_background_job(store.repo_root, conv.conv_id, detached_worker[conv.conv_id], adapter) == 1
+    latest = store.get_conversation(conv.conv_id)
+    assert not adapter.calls and latest.worktree_path is None
+    assert not (store.worktrees_dir / conv.conv_id).exists()
+    assert git(store.repo_root, "show-ref", "--verify", f"refs/heads/trio/{conv.conv_id}", check=False).returncode
+    if change == "new_run":
+        assert latest.run_id == "a_newer_run" and latest.status == "queued"
+
+
+def test_initialized_database_with_cold_cache_only_reads_schema(store, monkeypatch):
+    store.init_workspace()
+    monkeypatch.delitem(store_module._INITIALIZED_DBS, store.db_path)
+    statements = []
+    connect = TrioStore._connect
+
+    def traced_connect(writer):
+        conn = connect(writer)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    with patch.object(TrioStore, "_connect", traced_connect):
+        TrioStore(store.repo_root).init_workspace()
+    assert statements and all(statement.startswith("PRAGMA ") for statement in statements)
+
+
+def test_review_in_existing_worktree_coordinates_with_delivery_lock(store, monkeypatch):
+    conv = relay.dispatch_peer(store, prompt="Edit", adapter_override=FakeAdapter(edit=commit_edit)).conversation
+    starting, entered = Event(), Event()
+    start = runner._start_conversation
+    results = []
+
+    def signal_start(*args):
+        starting.set()
+        return start(*args)
+
+    monkeypatch.setattr(runner, "_start_conversation", signal_start)
+
+    def review_worktree():
+        results.append(relay.review_diff(TrioStore(store.repo_root), target_conv_id=conv.conv_id,
+                                       adapter_override=FakeAdapter(response="PASS", edit=lambda cwd: entered.set())))
+
+    with store.worktree_lock():
+        check = Thread(target=review_worktree)
+        check.start()
+        assert starting.wait(5)
+        assert not entered.wait(0.1)
+        assert store.get_conversation(conv.conv_id).status == "done"
+    check.join(5)
+    assert not check.is_alive() and entered.is_set() and results[0].verdict == "PASS"
+
+
+@pytest.mark.parametrize("kill_fails", [False, True])
+def test_cancel_stops_a_newly_published_pid_outside_sqlite_before_saving(store, monkeypatch, kill_fails):
+    conv = save_running(store, "conv_pid_handoff", pid=111)
+    stopped = []
+
+    def terminate(pid):
+        assert store._transaction.get() is None
+        assert store.get_conversation(conv.conv_id).status == "running"
+        stopped.append(pid)
+        if pid == 111:
+            latest = store.get_conversation(conv.conv_id)
+            latest.pid = 222
+            store.save_conversation(latest)
+        elif kill_fails:
+            raise RuntimeError("Could not stop process")
+
+    monkeypatch.setattr(runner, "_terminate_process_by_pid", terminate)
+    if kill_fails:
+        with pytest.raises(RuntimeError, match="Could not stop process"):
+            runner.cancel_conversation(store, conv.conv_id)
+        assert store.get_conversation(conv.conv_id).status == "running"
+    else:
+        assert runner.cancel_conversation(store, conv.conv_id).error_code == "cancelled"
+    assert stopped == [111, 222]

@@ -11,10 +11,10 @@ from pathlib import Path
 
 from trio_mcp.adapters.process import ORIGINAL_PYTHONPATH
 from trio_mcp.housekeeping import start_auto_gc
-from trio_mcp.delivery import _needs_worktree_prep, _prepare_dispatch_worktree
+from trio_mcp.delivery import needs_worktree_prep, prepare_dispatch_worktree, remove_preparing_worktree
 from trio_mcp.runner import (
-    _execute_turn,
-    _remove_worker_temp, finish_background_job, write_job_file,
+    execute_turn,
+    remove_worker_temp, finish_background_job, write_job_file,
 )
 from trio_mcp.store import IN_PROGRESS, TrioStore, reject_legacy_blocks, utc_now_iso
 
@@ -30,8 +30,7 @@ def run_background_job(repo_root: Path, conv_id: str, job_file: Path, adapter_ov
         if not isinstance(job, dict):
             raise ValueError(f"Expected a job object in {job_file}")
         payload = job
-        # Publish the PID before taking the potentially long preparation transaction.
-        # Otherwise the launcher can block behind preparation while setting the PID.
+        # Let the launcher publish the PID before preparation starts.
         deadline = time.monotonic() + 10
         while payload.get("await_launch") and conv.pid is None and conv.status in IN_PROGRESS:
             if time.monotonic() >= deadline:
@@ -51,24 +50,38 @@ def run_background_job(repo_root: Path, conv_id: str, job_file: Path, adapter_ov
             latest = store.get_conversation(conv_id)
             if (
                 latest.error_code == "cancelled" or latest.status not in IN_PROGRESS
-                or (latest.run_id is not None and latest.run_id != conv.run_id)
+                or latest.run_id != conv.run_id
             ):
                 return 1
-            if _needs_worktree_prep(conv):
-                _prepare_dispatch_worktree(store, conv)
-            conv.status = "running"
             conv.pid = os.getpid()
             conv.updated_at = utc_now_iso()
-            conv.last_summary = f"Running in background ({conv.harness})..."
             store.save_conversation(conv)
+        preparing = needs_worktree_prep(conv)
+        if preparing:
+            with store.worktree_lock():
+                latest = store.get_conversation(conv_id)
+                if latest.error_code == "cancelled" or latest.status not in IN_PROGRESS or latest.run_id != conv.run_id:
+                    return 1
+                prepare_dispatch_worktree(store, conv)
+        with store.write_transaction():
+            latest = store.get_conversation(conv_id)
+            stopped = latest.error_code == "cancelled" or latest.status not in IN_PROGRESS or latest.run_id != conv.run_id
+            if not stopped:
+                conv.status = "running"
+                conv.pid = os.getpid()
+                conv.updated_at = utc_now_iso()
+                conv.last_summary = f"Running in background ({conv.harness})..."
+                store.save_conversation(conv)
+        if stopped:
+            if preparing:
+                remove_preparing_worktree(store, conv_id)
+            return 1
         payload["status"] = "running"
         payload["cwd"] = conv.cwd
         write_job_file(job_file, payload)
         if mode == "dispatch" and adapter_override is None:
             start_auto_gc(store.repo_root)
-        if mode == "reply" and payload.get("next_turn_count"):
-            conv.turn_count = payload["next_turn_count"] - 1
-        _execute_turn(
+        execute_turn(
             store, conv,
             prompt=payload["prompt"],
             run_id=conv.run_id,
@@ -91,7 +104,7 @@ def run_background_job(repo_root: Path, conv_id: str, job_file: Path, adapter_ov
             conv.verdict = "UNKNOWN"
     finally:
         if conv is not None:
-            _remove_worker_temp(store, conv_id)
+            remove_worker_temp(store, conv_id)
     with store.write_transaction():
         if store.get_conversation(conv_id).error_code == "cancelled":
             return 1

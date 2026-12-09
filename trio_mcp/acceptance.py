@@ -71,6 +71,8 @@ def _host_command(args: list[str], cwd: Path, repo_root: Path) -> tuple[list[str
     env["PATH"] = os.pathsep.join(search)
 
     executable = Path(args[0])
+    if os.name == "nt" and executable.suffix.lower() in {".cmd", ".bat"}:
+        raise ValueError("Windows .cmd/.bat batch wrappers are not supported by accept_cmd. Use an executable directly.")
     if executable.is_absolute():
         candidates = [executable]
     elif executable.name == args[0] and not executable.drive:
@@ -85,6 +87,8 @@ def _host_command(args: list[str], cwd: Path, repo_root: Path) -> tuple[list[str
             resolved = found_path.resolve()
             if resolved.is_relative_to(cwd):
                 continue
+            if os.name == "nt" and resolved.suffix.lower() in {".cmd", ".bat"}:
+                raise ValueError("Windows .cmd/.bat batch wrappers are not supported by accept_cmd. Use an executable directly.")
             if os.name == "nt" and resolved.suffix.lower() not in {".exe", ".com"}:
                 continue
             # Python needs the venv path even when bin/python is a symlink to the base interpreter.

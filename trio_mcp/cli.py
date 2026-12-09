@@ -361,8 +361,8 @@ def wait(
         raise typer.BadParameter("Must be finite.", param_hint="--timeout")
     if not math.isfinite(interval) or interval <= 0:
         raise typer.BadParameter("Must be finite and greater than zero.", param_hint="--interval")
-    store = TrioStore(repo, read_only=True)
     try:
+        store = TrioStore(repo, read_only=True)
         if not store.repo_root.is_dir():
             raise KeyError(f"Unknown repository: {store.repo_root}")
         conv = wait_for_conversation(store, conv_id, timeout, interval=interval)
@@ -373,6 +373,12 @@ def wait(
         else:
             typer.echo(error, err=True)
         raise typer.Exit(3) from exc
+    except (RuntimeError, OSError) as exc:
+        if json_out:
+            typer.echo(json.dumps({"ok": False, "error_code": "operation_failed", "error": str(exc)}, indent=2))
+        else:
+            typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
 
     response_path = str(store.response_path(conv.conv_id))
     if json_out:
@@ -589,7 +595,11 @@ def setup_mcp(
         return
 
     failed = False
+    succeeded = 0
     for target_name in targets:
+        if t_norm == "all" and target_name in {"claude", "codex"} and not resolve_cli_command(target_name, [])[1]:
+            console.print(f"[yellow]SKIPPED[/yellow] {target_name}: binary not found in PATH")
+            continue
         try:
             if target_name == "antigravity":
                 ag_path = Path.home() / ".gemini" / "config" / "mcp_config.json"
@@ -603,10 +613,11 @@ def setup_mcp(
             else:
                 _register_mcp_cli(target_name, name, exe, args)
             console.print(f"[green]OK[/green] {target_name} registered '{name}'")
+            succeeded += 1
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
             failed = True
             console.print(f"[red]FAILED[/red] {target_name}: {escape(str(exc))}")
-    if failed:
+    if failed or not succeeded:
         raise typer.Exit(1)
 
 

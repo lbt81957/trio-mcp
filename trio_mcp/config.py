@@ -50,8 +50,8 @@ def load_settings(repo_root: Path) -> dict:
         for section in (dispatch, *(value for value in dispatch.values() if isinstance(value, dict))):
             if section.get("write_mode") == "blocks":
                 raise ValueError(
-                    f'{path}: write_mode="blocks" has been removed. To switch explicitly to direct writes, '
-                    'set write_mode = "direct" in that section, or remove write_mode after reviewing write permissions.'
+                    f'{path}: write_mode="blocks" has been removed. '
+                    'Remove write_mode from that section after reviewing write permissions.'
                 )
         settings = _merge(settings, data)
     return settings
