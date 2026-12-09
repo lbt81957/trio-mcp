@@ -118,6 +118,8 @@ timeout_sec = 1800
 
 ## CLI
 
+用 `trio cancel ID` 停止运行中的 worker；MCP 主机未提供工作区根目录时，可用 `TRIO_DEFAULT_REPO` 设置默认仓库。
+
 用 `trio review --file PATH --baseline-dir PATH` 与基线目录中的文件对比，用 `trio wait ID` 等待任务结束，用 `trio diff ID` 查看 worktree 的改动。需要覆盖内容不同的 Git 忽略文件时，可运行 `trio apply ID --include-ignored GLOB --overwrite-ignored`。
 
 ## 开发

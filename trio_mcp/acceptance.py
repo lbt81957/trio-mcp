@@ -19,8 +19,17 @@ from trio_mcp.adapters.process import build_clean_env
 from trio_mcp.store import AcceptanceResult
 
 
+def _split_command(cmd: str, *, windows: bool = os.name == "nt") -> list[str]:
+    if not windows:
+        return shlex.split(cmd)
+    return [
+        token[1:-1] if len(token) >= 2 and token[0] in {'"', "'"} and token[-1] == token[0] else token
+        for token in shlex.split(cmd, posix=False)
+    ]
+
+
 def acceptance_args(cmd: str | list[str]) -> list[str]:
-    args = shlex.split(cmd) if isinstance(cmd, str) else cmd
+    args = _split_command(cmd) if isinstance(cmd, str) else cmd
     if not isinstance(args, list) or any(not isinstance(arg, str) or "\0" in arg for arg in args):
         raise ValueError("Acceptance cmd must be a command string or an array of strings.")
     if args and not args[0].strip():

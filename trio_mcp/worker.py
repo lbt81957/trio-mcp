@@ -34,10 +34,14 @@ def run_background_job(repo_root: Path, conv_id: str, job_file: Path, adapter_ov
         conv.review_key = payload.get("review_key") or conv.review_key
         if mode != "reply" and conv.original_prompt is None:
             conv.original_prompt = payload["prompt"]
-        conv.status = "running"
-        conv.updated_at = utc_now_iso()
-        conv.last_summary = f"Running in background ({conv.harness}, effort={conv.effort})..."
-        store.save_conversation(conv)
+        with store.write_transaction():
+            if store.get_conversation(conv_id).error_code == "cancelled":
+                return 1
+            conv.status = "running"
+            conv.pid = os.getpid()
+            conv.updated_at = utc_now_iso()
+            conv.last_summary = f"Running in background ({conv.harness}, effort={conv.effort})..."
+            store.save_conversation(conv)
         payload["status"] = "running"
         write_job_file(job_file, payload)
         if mode == "dispatch" and adapter_override is None:

@@ -15,6 +15,9 @@ from pydantic import BaseModel, Field, computed_field
 
 IN_PROGRESS = {"queued", "running"}
 ConversationStatus = Literal["queued", "running", "done", "failed", "timeout"]
+_INITIALIZED_DBS: dict[Path, tuple[int, int, int]] = {}
+# An in-place overwrite can preserve both file identity and creation time on Windows.
+_INITIALIZED_DB_CONTENTS: dict[Path, tuple[int, int]] = {}
 
 
 def utc_now_iso() -> str:
@@ -265,10 +268,26 @@ class TrioStore:
             if "diff_hash" in review_columns:
                 # Old content hashes cannot be mapped to a conversation or review root.
                 conn.execute("ALTER TABLE review_rounds RENAME COLUMN diff_hash TO review_key")
+        stat = self.db_path.stat()
+        _INITIALIZED_DBS[self.db_path] = (stat.st_dev, stat.st_ino, stat.st_ctime_ns)
+        _INITIALIZED_DB_CONTENTS[self.db_path] = (stat.st_mtime_ns, stat.st_size)
         self._initialized = True
 
     def _ensure_initialized(self) -> None:
         if not self._initialized:
+            try:
+                stat = self.db_path.stat()
+            except FileNotFoundError:
+                pass
+            else:
+                if (
+                    (stat.st_dev, stat.st_ino, stat.st_ctime_ns) == _INITIALIZED_DBS.get(self.db_path)
+                    and (stat.st_mtime_ns, stat.st_size) == _INITIALIZED_DB_CONTENTS.get(self.db_path)
+                    and (self.trio_dir / ".gitignore").is_file()
+                    and self.logs_dir.is_dir()
+                ):
+                    self._initialized = True
+                    return
             self.init_workspace()
 
     def save_conversation(self, conv: ConversationRecord, *, start_reply: bool = False) -> None:

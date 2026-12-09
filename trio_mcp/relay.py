@@ -9,10 +9,12 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +54,20 @@ from trio_mcp.workspace import (
     worker_patch,
     write_sets_overlap,
 )
+
+
+_REAL_TIME = time
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+
+    _KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _KERNEL32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    _KERNEL32.OpenProcess.restype = wintypes.HANDLE
+    _KERNEL32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    _KERNEL32.WaitForSingleObject.restype = wintypes.DWORD
+    _KERNEL32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    _KERNEL32.CloseHandle.restype = wintypes.BOOL
 
 
 logger = logging.getLogger(__name__)
@@ -130,10 +146,10 @@ def capture_git_diff(
     return "\n".join(status + ([stat.strip()] if stat else [])), _diff_excerpt("".join(diff_parts))
 
 
-def _diff_excerpt(diff: str) -> str:
-    if len(diff) > 16000:
+def _diff_excerpt(diff: str, limit: int = 16_000) -> str:
+    if len(diff) > limit:
         notice = f"\n[TRUNCATED diff from {len(diff)} characters]"
-        return diff[:16000 - len(notice)] + notice
+        return diff[:limit - len(notice)] + notice
     return diff
 
 
@@ -923,22 +939,13 @@ def is_pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     if os.name == "nt":
-        import ctypes
-        from ctypes import wintypes
-
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
-        kernel.OpenProcess.restype = wintypes.HANDLE
-        kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
-        kernel.WaitForSingleObject.restype = wintypes.DWORD
-        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
-        handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        handle = _KERNEL32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
         if not handle:
             return ctypes.get_last_error() != 87  # ERROR_INVALID_PARAMETER: PID is gone
         try:
-            return kernel.WaitForSingleObject(handle, 0) != 0  # WAIT_OBJECT_0: process exited
+            return _KERNEL32.WaitForSingleObject(handle, 0) != 0  # WAIT_OBJECT_0: process exited
         finally:
-            kernel.CloseHandle(handle)
+            _KERNEL32.CloseHandle(handle)
 
     try:
         # Reap exited children of a long-lived MCP server before probing their PIDs.
@@ -995,16 +1002,172 @@ def refresh_worker_status(store: TrioStore, conv: ConversationRecord) -> Convers
     return conv
 
 
+def _process_tree_pids(pid: int) -> list[int]:
+    children: dict[int, list[int]] = {}
+    if os.name == "nt":
+        class ProcessEntry(ctypes.Structure):
+            _fields_ = [
+                ("size", wintypes.DWORD), ("usage", wintypes.DWORD), ("pid", wintypes.DWORD),
+                ("heap", ctypes.c_size_t), ("module", wintypes.DWORD), ("threads", wintypes.DWORD),
+                ("parent", wintypes.DWORD), ("priority", wintypes.LONG), ("flags", wintypes.DWORD),
+                ("name", wintypes.WCHAR * 260),
+            ]
+
+        _KERNEL32.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+        _KERNEL32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        for name in ("Process32FirstW", "Process32NextW"):
+            function = getattr(_KERNEL32, name)
+            function.argtypes = (wintypes.HANDLE, ctypes.POINTER(ProcessEntry))
+            function.restype = wintypes.BOOL
+        snapshot = _KERNEL32.CreateToolhelp32Snapshot(2, 0)  # TH32CS_SNAPPROCESS
+        if snapshot == wintypes.HANDLE(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            entry = ProcessEntry()
+            entry.size = ctypes.sizeof(entry)
+            found = _KERNEL32.Process32FirstW(snapshot, ctypes.byref(entry))
+            while found:
+                children.setdefault(entry.parent, []).append(entry.pid)
+                found = _KERNEL32.Process32NextW(snapshot, ctypes.byref(entry))
+            if ctypes.get_last_error() != 18:  # ERROR_NO_MORE_FILES
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            _KERNEL32.CloseHandle(snapshot)
+    else:
+        result = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid="], capture_output=True, check=True)
+        for line in result.stdout.splitlines():
+            child, parent = map(int, line.split())
+            children.setdefault(parent, []).append(child)
+    targets = [pid]
+    seen = {pid}
+    for parent in targets:
+        for child in children.get(parent, []):
+            if child not in seen:
+                targets.append(child)
+                seen.add(child)
+    return targets
+
+
+def _terminate_process_by_pid(pid: int) -> None:
+    if pid <= 0 or pid == os.getpid():
+        raise ValueError("Refusing to terminate an invalid or current process ID.")
+    targets = _process_tree_pids(pid)
+    if os.name == "nt":
+        result = subprocess.run(
+            ["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True,
+            timeout=5, check=False, creationflags=CREATE_NO_WINDOW,
+        )
+        if result.returncode:
+            # Restricted Windows tokens can block taskkill's process queries while
+            # still allowing native snapshots and termination of our own children.
+            for target in reversed(targets):
+                try:
+                    os.kill(target, signal.SIGTERM)
+                except OSError:
+                    if is_pid_alive(target):
+                        raise
+    else:
+        # Harnesses start their own sessions. Include descendants outside the worker's group.
+        for target in reversed(targets):
+            try:
+                if os.getpgid(target) == target:
+                    os.killpg(target, signal.SIGKILL)
+                else:
+                    os.kill(target, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    deadline = time.monotonic() + 5
+    while any(is_pid_alive(target) for target in targets):
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Worker {pid} did not stop after termination.")
+        time.sleep(0.01)
+
+
+def cancel_conversation(store: TrioStore, conv_id: str) -> ConversationRecord:
+    with store.write_transaction():
+        conv = refresh_worker_status(store, store.get_conversation(conv_id))
+        if conv.status not in IN_PROGRESS:
+            raise ValueError(f"Conversation {conv_id} is not in progress ({conv.status}).")
+        if conv.pid is not None:
+            _terminate_process_by_pid(conv.pid)
+        _remove_worker_temp(store, conv_id)
+        conv.status = "failed"
+        conv.error_code = "cancelled"
+        conv.error = conv.last_summary = conv.last_response = "Cancelled by user"
+        conv.updated_at = utc_now_iso()
+        if conv.mode == "review":
+            conv.verdict = "UNKNOWN"
+        store.write_response(conv)
+        stem = _job_stem(conv, conv.run_id) if conv.run_id else conv_id
+        job_file = store.logs_dir / f"{stem}.job.json"
+        try:
+            payload = json.loads(job_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            payload = {}
+        finish_background_job(store, conv, job_file, payload if isinstance(payload, dict) else {})
+        store.save_conversation(conv)
+        return conv
+
+
+def _db_fingerprint(db_path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        stat = os.stat(db_path)
+    except FileNotFoundError:
+        return None
+    sizes = []
+    for suffix in ("-wal", "-journal"):
+        try:
+            sizes.append(os.stat(f"{db_path}{suffix}").st_size)
+        except FileNotFoundError:
+            sizes.append(0)
+    return stat.st_mtime_ns, stat.st_size, sizes[0], sizes[1]
+
+
+def _wait_for_pid_or_sleep(pid: int | None, seconds: float) -> bool:
+    if time is _REAL_TIME and os.name == "nt" and pid is not None and pid > 0 and pid != os.getpid():
+        handle = _KERNEL32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not handle:
+            if ctypes.get_last_error() == 87:  # ERROR_INVALID_PARAMETER: PID is gone
+                return True
+        else:
+            try:
+                result = _KERNEL32.WaitForSingleObject(handle, max(1, int(seconds * 1000)))
+                if result == 0:  # WAIT_OBJECT_0
+                    return True
+                if result == 258:  # WAIT_TIMEOUT
+                    return False
+            finally:
+                _KERNEL32.CloseHandle(handle)
+    time.sleep(seconds)
+    return False
+
+
 def wait_for_conversation(
     store: TrioStore, conv_id: str, wait_sec: float, *, interval: float = 1,
+    on_tick: Callable[[ConversationRecord, float], None] | None = None,
 ) -> ConversationRecord:
-    deadline = time.monotonic() + max(wait_sec, 0)
+    started = time.monotonic()
+    deadline = started + max(wait_sec, 0)
+    last_tick = started
+    conv = refresh_worker_status(store, store.get_conversation(conv_id))
+    last_fp = _db_fingerprint(store.db_path)
     while True:
-        conv = refresh_worker_status(store, store.get_conversation(conv_id))
-        remaining = deadline - time.monotonic()
+        now = time.monotonic()
+        remaining = deadline - now
         if conv.status not in IN_PROGRESS or remaining <= 0:
             return conv
-        time.sleep(min(interval, remaining))
+        if on_tick is not None and now - last_tick >= 5:
+            on_tick(conv, now - started)
+            last_tick = now
+        sleep_sec = min(interval, remaining)
+        if on_tick is not None:
+            sleep_sec = min(sleep_sec, max(0, last_tick + 5 - time.monotonic()))
+        if _wait_for_pid_or_sleep(conv.pid, sleep_sec):
+            last_fp = None
+        fp = _db_fingerprint(store.db_path)
+        if conv.pid is None or fp is None or fp != last_fp or not is_pid_alive(conv.pid):
+            conv = refresh_worker_status(store, store.get_conversation(conv_id))
+            last_fp = fp
 
 
 def read_log_tail(store: TrioStore, conv: ConversationRecord, tail_lines: int) -> str:
@@ -1194,6 +1357,8 @@ def review_diff(
         diff_stat, diff_excerpt = (
             _review_target_diff(target_conv) if target_conv else capture_git_diff(review_root)
         )
+    diff_stat = _diff_excerpt(diff_stat)
+    diff_excerpt = _diff_excerpt(diff_excerpt, limit=64_000)
     conv_id = f"rev_{uuid.uuid4().hex[:8]}"
     now = utc_now_iso()
     conv = ConversationRecord(

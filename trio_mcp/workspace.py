@@ -644,6 +644,16 @@ def scoped_file(root: Path, relative: str) -> Path:
     return target
 
 
+def _review_text(path: Path) -> tuple[str, bool]:
+    if not path.is_file():
+        return "", False
+    limit = 262_144
+    with path.open("rb") as file:
+        data = file.read(limit + 1)
+    text = data[:limit].decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+    return text, len(data) > limit
+
+
 def review_files(cwd: Path, files: list[str], baseline: Path | None) -> tuple[str, str]:
     parts = []
     names = []
@@ -657,13 +667,18 @@ def review_files(cwd: Path, files: list[str], baseline: Path | None) -> tuple[st
         previous = scoped_file(baseline, rel) if baseline else None
         if not path.is_file() and not (previous and previous.is_file()):
             raise ValueError(f"Review file does not exist: {rel}")
-        after = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+        after, after_truncated = _review_text(path)
         if previous is None:
             parts.append(f"--- FILE {rel} ---\n{after}\n--- END FILE {rel} ---\n")
-            continue
-        before = previous.read_text(encoding="utf-8", errors="replace") if previous.is_file() else ""
-        diff = _text_diff(rel, before, after, previous.is_file(), path.is_file())
-        parts.append(diff or f"{rel} has identical content in both directories.\n")
+            before_truncated = False
+        else:
+            before, before_truncated = _review_text(previous)
+            diff = _text_diff(rel, before, after, previous.is_file(), path.is_file())
+            scope = "the reviewed prefixes" if before_truncated or after_truncated else "both directories"
+            parts.append(diff or f"{rel} has identical content in {scope}.\n")
+        for label, truncated in (("current file", after_truncated), ("baseline", before_truncated)):
+            if truncated:
+                parts.append(f"[TRUNCATED {rel}: {label} after 262144 bytes]\n")
     return "\n".join(names), "\n".join(parts)
 
 

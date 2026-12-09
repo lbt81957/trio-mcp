@@ -118,6 +118,8 @@ Use `trio gc --repo PATH` to preview broader cleanup, and add `--apply` to run i
 
 ## CLI
 
+Use `trio cancel ID` to stop a running worker; `TRIO_DEFAULT_REPO` sets the fallback repository for MCP hosts without workspace roots.
+
 Use `trio review --file PATH --baseline-dir PATH` to compare files against a baseline, `trio wait ID` to wait for completion, and `trio diff ID` to inspect a worktree. Use `trio apply ID --include-ignored GLOB --overwrite-ignored` when differing ignored destination files should be replaced.
 
 ## Development

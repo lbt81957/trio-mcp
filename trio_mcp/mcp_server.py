@@ -111,9 +111,16 @@ def _repo_tool(tool):
         repo = Path(repo_path).absolute()
         try:
             host_repo = _host_repo(ctx) if repo_path == "." and ctx is not None else None
+            if repo_path == "." and host_repo is None:
+                default_repo = os.environ.get("TRIO_DEFAULT_REPO")
+                if default_repo and Path(default_repo).is_dir():
+                    default_root = Path(default_repo).resolve()
+                    host_repo = _find_git_root(default_root) or default_root
             root = host_repo or repo.resolve()
             repo = host_repo or _find_git_root(root) or root
             kwargs["repo_path"] = str(root)
+            if "ctx" in signature.parameters:
+                kwargs["ctx"] = ctx
             data = tool(**kwargs)
         except tuple(_ERROR_CODES) as exc:
             code = next(code for kind, code in _ERROR_CODES.items() if isinstance(exc, kind))
@@ -162,6 +169,11 @@ def _conversation_result(store: TrioStore, conv: ConversationRecord, *, full: bo
     summary = conv.last_summary if running or conv.error_code == ACCEPTANCE_FAILED else (
         conv.last_response.strip() or conv.last_summary
     )
+    if running and not row:
+        summary = (
+            f"Still running ({conv.harness}). Run wait_cmd in a background shell or call "
+            "trio_status(wait_sec=110) before ending your turn."
+        )
     if full:
         data = conv.model_dump()
     else:
@@ -183,6 +195,10 @@ def _conversation_result(store: TrioStore, conv: ConversationRecord, *, full: bo
         data["response_path"] = str(store.response_path(conv.conv_id))
         if running:
             data["wait_cmd"] = _wait_command(store, conv.conv_id)
+            if full:
+                tail = read_log_tail(store, conv, 10)
+                if tail:
+                    data["log_tail"] = tail[-2000:]
     if not running and (conv.status in {"failed", "timeout"} or not conv.last_response.strip()):
         tail = read_log_tail(store, conv, 20)
         if tail:
@@ -190,10 +206,27 @@ def _conversation_result(store: TrioStore, conv: ConversationRecord, *, full: bo
     return data
 
 
-def _await_result(store: TrioStore, out: RelayOutcome, wait_sec: int) -> dict:
+def _progress_tick(ctx: Context | None, wait_sec: float):
+    def on_tick(conv: ConversationRecord, elapsed: float) -> None:
+        try:
+            meta = ctx.request_context.meta if ctx is not None else None
+            if isinstance(meta, dict):
+                token = meta.get("progress_token", meta.get("progressToken"))
+            else:
+                token = getattr(meta, "progressToken", None)
+            if token is not None:
+                from_thread.run(ctx.report_progress, round(elapsed, 1), float(wait_sec), f"{conv.harness} {conv.status}")
+        except Exception:
+            # Progress is optional, including when a host has no live request or token.
+            pass
+
+    return on_tick
+
+
+def _await_result(store: TrioStore, out: RelayOutcome, wait_sec: int, ctx: Context | None = None) -> dict:
     conv = out.conversation
     if conv.status in IN_PROGRESS and wait_sec > 0:
-        conv = wait_for_conversation(store, conv.conv_id, wait_sec, interval=0.2)
+        conv = wait_for_conversation(store, conv.conv_id, wait_sec, interval=0.2, on_tick=_progress_tick(ctx, wait_sec))
     return _conversation_result(store, conv)
 
 
@@ -206,7 +239,7 @@ def trio_ask(
     *,
     ctx: Context | None = None,
 ) -> dict:
-    """Ask a peer read-only. Use review for a PASS or REVISE verdict."""
+    """Ask a peer read-only; review for PASS/REVISE. If status is running, run wait_cmd in a background shell or poll trio_status."""
     store = _get_store(repo_path)
     wait_sec = sync_wait_seconds(load_settings(store.repo_root))
     if review is None:
@@ -214,7 +247,7 @@ def trio_ask(
     else:
         entries = [review] if isinstance(review, str) else review
         out = review_diff(store, to=to, review=entries, focus=prompt, background=True)
-    return _await_result(store, out, wait_sec)
+    return _await_result(store, out, wait_sec, ctx)
 
 
 @_repo_tool
@@ -227,14 +260,14 @@ def trio_dispatch(
     *,
     ctx: Context | None = None,
 ) -> dict:
-    """Delegate edits from the current checkout. Use wait_cmd or trio_status while it runs."""
+    """Delegate edits from the current checkout. If status is running, run wait_cmd in a background shell or poll trio_status."""
     store = _get_store(repo_path)
     wait_sec = sync_wait_seconds(load_settings(store.repo_root))
     out = dispatch_peer(
         store, prompt=prompt, to=to, use_worktree=worktree, accept_cmd=accept_cmd,
         snapshot="working" if worktree else "head", background=True,
     )
-    return _await_result(store, out, wait_sec)
+    return _await_result(store, out, wait_sec, ctx)
 
 
 @_repo_tool
@@ -245,7 +278,7 @@ def trio_reply(
     *,
     ctx: Context | None = None,
 ) -> dict:
-    """Continue in the original mode. Omit message to retry an eligible run in a fresh session."""
+    """Continue; omit message to retry in a fresh session. If status is running, run wait_cmd in a background shell or poll trio_status."""
     store = _get_store(repo_path)
     wait_sec = sync_wait_seconds(load_settings(store.repo_root))
     if message is None:
@@ -255,7 +288,7 @@ def trio_reply(
             raise type(exc)(f"{exc} Pass message to continue the existing conversation.") from exc
     else:
         out = reply_peer(store, conv_id=conv_id, message=message, background=True)
-    return _await_result(store, out, wait_sec)
+    return _await_result(store, out, wait_sec, ctx)
 
 
 @_repo_tool
@@ -270,7 +303,8 @@ def trio_status(
     """Check a conversation by ID. Omit the ID for recent conversations and available agents."""
     store = _get_store(repo_path, read_only=True)
     if conv_id:
-        conv = wait_for_conversation(store, conv_id, min(wait_sec, MAX_STATUS_WAIT_SEC))
+        wait_sec = min(wait_sec, MAX_STATUS_WAIT_SEC)
+        conv = wait_for_conversation(store, conv_id, wait_sec, on_tick=_progress_tick(ctx, wait_sec))
         return _conversation_result(store, conv, full=full)
 
     settings = load_settings(store.repo_root)

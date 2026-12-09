@@ -26,6 +26,7 @@ from trio_mcp.relay import (
     ACCEPTANCE_FAILED,
     apply_worktree,
     ask_peer,
+    cancel_conversation,
     cleanup_worktree,
     dispatch_peer,
     get_worktree_diff,
@@ -402,6 +403,28 @@ def wait(
         raise typer.Exit(2)
     if conv.status != "done" or conv.error_code == ACCEPTANCE_FAILED:
         raise typer.Exit(1)
+
+
+@app.command()
+def cancel(
+    conv_id: str = typer.Argument(..., help="Conversation or worker ID to cancel."),
+    repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
+    json_out: bool = typer.Option(False, "--json", help="Print the full status as JSON."),
+) -> None:
+    """Stop a running worker and mark its conversation as cancelled."""
+    try:
+        conv = cancel_conversation(TrioStore(repo), conv_id)
+    except (KeyError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        error = str(exc.args[0]) if isinstance(exc, KeyError) else str(exc)
+        if json_out:
+            typer.echo(json.dumps({"ok": False, "error": error}, ensure_ascii=False))
+        else:
+            typer.echo(error, err=True)
+        raise typer.Exit(1) from exc
+    if json_out:
+        typer.echo(conv.model_dump_json(indent=2))
+    else:
+        typer.echo(f"{conv.conv_id}: {conv.error}")
 
 
 @app.command()
