@@ -91,35 +91,23 @@ class ClaudeAdapter:
         sandbox: str = "read-only",
         session_id: str | None = None,
         model: str | None = None,
-        effort: str | None = "high",
+        effort: str | None = None,
         logs_dir: Path,
         run_id: str,
         timeout_sec: int = 300,
         extra_env: dict[str, str] | None = None,
-        restricted_tools: bool = False,
         extra_read_dirs: list[str] | None = None,
     ) -> TurnResult:
         """Run or resume a persistent Claude Code session."""
         args = ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
         settings = None
         if sandbox == "read-only":
-            tools = ["Read", "Grep", "Glob"]
-            allowed_tools = tools.copy()
-            if not restricted_tools:
-                tools.extend(WEB_TOOLS)
-                allowed_tools.extend((*WEB_TOOLS, "mcp__trio__trio_status"))
+            tools = ["Read", "Grep", "Glob", *WEB_TOOLS]
+            allowed_tools = [*tools, "mcp__trio__trio_status"]
             args.extend(["--permission-mode", "dontAsk", "--tools", ",".join(tools)])
             args.extend(["--allowedTools", ",".join(allowed_tools)])
-            if restricted_tools:
-                settings = {"disableAllHooks": True}
-                args.extend([
-                    "--safe-mode", "--setting-sources", "user",
-                    "--strict-mcp-config", "--disallowedTools", "mcp__*",
-                ])
         else:
-            allowed_tools = ["Bash"]
-            if not restricted_tools:
-                allowed_tools.extend(WEB_TOOLS)
+            allowed_tools = ["Bash", *WEB_TOOLS]
             args.extend(["--permission-mode", "acceptEdits", "--allowedTools", ",".join(allowed_tools)])
             if extra_read_dirs:
                 patterns = [pattern for directory in extra_read_dirs for pattern in _path_permission_patterns(directory)]

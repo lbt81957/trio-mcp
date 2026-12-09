@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import tomllib
 from pathlib import Path
 
@@ -14,15 +13,13 @@ MAX_SYNC_WAIT_SEC = 50
 
 
 class RunDefaults(BaseModel):
-    effort: str = "high"
+    effort: str | None = None
     model: str | None = None
     timeout_sec: int = Field(default=1800, gt=0)
-    clean_context: bool = False
 
 
 _DEFAULTS = {
-    ("dispatch", "codex"): {"effort": "xhigh"},
-    ("ask", "agy"): {"effort": "medium", "timeout_sec": 600, "clean_context": True},
+    ("ask", "agy"): {"timeout_sec": 600},
 }
 
 
@@ -39,10 +36,25 @@ def _merge(base: dict, overrides: dict) -> dict:
 
 
 def load_settings(repo_root: Path) -> dict:
-    return _merge(
-        _read(Path.home() / ".trio-mcp" / "roles.toml"),
-        _read(repo_root / ".trio" / "roles.toml"),
-    )
+    settings = {}
+    for path in (Path.home() / ".trio-mcp" / "roles.toml", repo_root / ".trio" / "roles.toml"):
+        data = _read(path)
+        # Validate each layer before merging: an override must never hide an old safety policy.
+        if "harnesses" in data:
+            raise ValueError(
+                f"{path}: [harnesses] was removed. Move settings to [ask.<h>], [review.<h>], "
+                "or [dispatch.<h>]; set [dispatch.<h>] allow_unsandboxed_write = false "
+                "to preserve a write opt-out."
+            )
+        dispatch = setting_section(data, "dispatch")
+        for section in (dispatch, *(value for value in dispatch.values() if isinstance(value, dict))):
+            if section.get("write_mode") == "blocks":
+                raise ValueError(
+                    f'{path}: write_mode="blocks" has been removed. To switch explicitly to direct writes, '
+                    'set write_mode = "direct" in that section, or remove write_mode after reviewing write permissions.'
+                )
+        settings = _merge(settings, data)
+    return settings
 
 
 def setting_section(data: dict, name: str) -> dict:
@@ -77,28 +89,14 @@ def sync_wait_seconds(settings: dict) -> int:
 
 
 def allow_write_default(settings: dict, harness: str) -> bool:
-    value = os.environ.get("TRIO_ALLOW_UNSANDBOXED_WRITE")
-    if value is not None:
-        value = value.strip().lower()
-        if value in {"1", "true", "yes", "on"}:
-            return True
-        if value in {"0", "false", "no", "off"}:
-            return False
-        raise ValueError("TRIO_ALLOW_UNSANDBOXED_WRITE must be a boolean.")
     dispatch = setting_section(settings, "dispatch")
     default = dispatch.get("allow_unsandboxed_write", harness in {"claude", "agy"})
-    # Honor existing repository opt-outs from Windows writes.
-    legacy = setting_section(setting_section(settings, "harnesses"), harness)
-    default = legacy.get("allow_unsandboxed_write", default)
     override = setting_section(dispatch, harness).get("allow_unsandboxed_write", default)
     return _boolean("allow_unsandboxed_write", override)
 
 
 def snapshot_limit(settings: dict) -> int:
-    configured = setting_section(settings, "dispatch").get("snapshot_max_mb", 200)
-    value = os.environ.get("TRIO_SNAPSHOT_MAX_MB", configured)
-    if isinstance(value, str):
-        value = int(value) if value.isascii() and value.isdecimal() else None
+    value = setting_section(settings, "dispatch").get("snapshot_max_mb", 200)
     if type(value) is not int or value < 0:
         raise ValueError("snapshot_max_mb must be a non-negative integer.")
     return value * 1024 * 1024

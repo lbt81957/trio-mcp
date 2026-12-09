@@ -39,8 +39,7 @@ def _parse_codex_jsonl(stdout: str) -> tuple[str | None, str | None, dict[str, A
             usage = ev["usage"]
         if ev.get("type") in {"turn.failed", "error"}:
             error = ev.get("error") or ev.get("message")
-            if error:
-                errors.append(str(error))
+            errors.append(f"{ev['type']}: {error or 'Codex reported a fatal turn failure'}")
 
     return session_id, observed_model, usage, messages, "\n".join(errors)
 
@@ -78,7 +77,7 @@ class CodexAdapter:
         sandbox: str = "read-only",
         session_id: str | None = None,
         model: str | None = None,
-        effort: str | None = "high",
+        effort: str | None = None,
         logs_dir: Path,
         run_id: str,
         timeout_sec: int = 300,
@@ -142,7 +141,7 @@ class CodexAdapter:
             stderr=res.stderr, returncode=res.returncode, diagnostic=diagnostic,
             response_fallback=res.stdout if not messages else "",
         )
-        if res.returncode != 0 or limit:
+        if res.returncode != 0 or limit or diagnostic:
             return TurnResult(
                 adapter_name=self.name,
                 ok=False,
@@ -153,7 +152,7 @@ class CodexAdapter:
                 error_code=HOST_LIMIT if limit else None,
                 raw_error=limit or (
                     f"codex timed out after {timeout_sec}s" if res.timed_out
-                    else f"codex exited {res.returncode}: {(res.stderr or res.stdout)[:500]}"
+                    else diagnostic or f"codex exited {res.returncode}: {(res.stderr or res.stdout)[:500]}"
                 ),
                 duration_sec=res.duration_sec,
                 stdout_log=str(res.stdout_log) if res.stdout_log else None,

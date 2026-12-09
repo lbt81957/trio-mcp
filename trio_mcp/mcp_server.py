@@ -6,6 +6,7 @@ import inspect
 import json
 import os
 import re
+import shlex
 import sys
 from functools import wraps
 from pathlib import Path
@@ -27,15 +28,14 @@ from trio_mcp.relay import (
     apply_worktree,
     ask_peer,
     dispatch_peer,
-    read_log_tail,
     reply_peer,
-    refresh_worker_status,
+    retry_eligible,
     retry_peer,
     review_diff,
-    wait_for_conversation,
 )
+from trio_mcp.runner import read_log_tail, refresh_worker_status, wait_for_conversation
 from trio_mcp.store import IN_PROGRESS, ConversationRecord, TrioStore
-from trio_mcp.workspace import git_root
+from trio_mcp.workspace import canonical_repo, find_git_root as _find_git_root
 
 mcp = MCPServer("trio-mcp")
 Harness = Literal["codex", "claude", "agy"]
@@ -43,7 +43,6 @@ RepoPath = Annotated[str, Field(description="Repository path. Defaults to the ho
 ROOTS_TIMEOUT_SEC = 2
 MAX_STATUS_WAIT_SEC = 110
 MAX_RESULT_ITEMS = 30
-_WAIT_QUOTE_ESCAPES = str.maketrans({char: "\\" + char for char in ("\\", '"', "$", "`")})
 
 _ERROR_CODES = {
     KeyError: "not_found",
@@ -71,16 +70,14 @@ async def _list_host_roots(ctx: Context) -> list[Root]:
     return []
 
 
-def _find_git_root(path: Path) -> Path | None:
-    try:
-        return git_root(path)
-    except (OSError, RuntimeError, ValueError):
-        return None
-
-
 def _host_repo(ctx: Context) -> Path | None:
     # MCPServer runs synchronous tools on AnyIO worker threads.
-    for root in from_thread.run(_list_host_roots, ctx):
+    repos = set()
+    try:
+        roots = from_thread.run(_list_host_roots, ctx)
+    except Exception:
+        roots = []
+    for root in roots:
         try:
             uri = urlsplit(str(root.uri))
             if uri.scheme != "file":
@@ -94,10 +91,32 @@ def _host_repo(ctx: Context) -> Path | None:
             if path.is_absolute():
                 repo = _find_git_root(path.parent if path.is_file() else path)
                 if repo is not None:
-                    return repo
+                    repos.add(repo.resolve())
         except (OSError, ValueError):
             continue
-    return None
+    if len(repos) > 1:
+        detected = ", ".join(str(repo) for repo in sorted(repos))
+        raise ValueError(f"Host returned multiple repositories: {detected}. Pass repo_path explicitly.")
+    return next(iter(repos), None)
+
+
+def _resolve_repo(repo_path: str, ctx: Context | None) -> Path:
+    if repo_path == ".":
+        if ctx is not None and (host_repo := _host_repo(ctx)) is not None:
+            return host_repo
+        default_repo = os.environ.get("TRIO_DEFAULT_REPO")
+        if default_repo:
+            path = Path(default_repo).resolve()
+            if not path.is_dir():
+                raise ValueError(f"TRIO_DEFAULT_REPO is not an existing directory: {path}")
+            return canonical_repo(path)
+        if (root := _find_git_root(Path.cwd())) is not None:
+            return root
+        raise ValueError("No repository root found. Pass repo_path explicitly or set TRIO_DEFAULT_REPO.")
+    path = Path(repo_path).resolve()
+    if not path.is_dir():
+        raise ValueError(f"Repository directory does not exist: {path}")
+    return canonical_repo(path)
 
 
 def _repo_tool(tool):
@@ -110,15 +129,8 @@ def _repo_tool(tool):
         ctx = kwargs.pop("ctx", None)
         repo = Path(repo_path).absolute()
         try:
-            host_repo = _host_repo(ctx) if repo_path == "." and ctx is not None else None
-            if repo_path == "." and host_repo is None:
-                default_repo = os.environ.get("TRIO_DEFAULT_REPO")
-                if default_repo and Path(default_repo).is_dir():
-                    default_root = Path(default_repo).resolve()
-                    host_repo = _find_git_root(default_root) or default_root
-            root = host_repo or repo.resolve()
-            repo = host_repo or _find_git_root(root) or root
-            kwargs["repo_path"] = str(root)
+            repo = _resolve_repo(repo_path, ctx)
+            kwargs["repo_path"] = str(repo)
             if "ctx" in signature.parameters:
                 kwargs["ctx"] = ctx
             data = tool(**kwargs)
@@ -140,14 +152,29 @@ def _get_store(repo_path: str, *, read_only: bool = False) -> TrioStore:
     return TrioStore(root, read_only=read_only)
 
 
-def _wait_command(store: TrioStore, conv_id: str) -> str:
-    launcher = Path(__file__).resolve().parents[1] / "trio_wait.py"
-    args = [Path(sys.executable).as_posix(), launcher.as_posix(), conv_id, "--repo", store.repo_root.as_posix()]
-    # Double quotes handle spaces in Bash and cmd. PowerShell needs & for a quoted executable.
-    return " ".join(
-        arg if re.fullmatch(r"[A-Za-z0-9_./:-]+", arg) else f'"{arg.translate(_WAIT_QUOTE_ESCAPES)}"'
+def _command_str(args: list[str]) -> str:
+    if os.name != "nt":
+        return shlex.join(args)
+    # Commands on Windows are PowerShell syntax. Single quotes preserve literal paths.
+    quoted = [
+        arg if re.fullmatch(r"[A-Za-z0-9_./:-]+", arg) else "'" + arg.replace("'", "''") + "'"
         for arg in args
-    )
+    ]
+    return ("& " if quoted[0] != args[0] else "") + " ".join(quoted)
+
+
+def _conversation_command(store: TrioStore, conv_id: str, *, cancel: bool = False) -> str:
+    launcher = Path(__file__).resolve().parents[1] / "trio_wait.py"
+    args = [Path(sys.executable).as_posix(), launcher.as_posix()]
+    return _command_str([*args, *(["--cancel"] if cancel else []), conv_id, "--repo", store.repo_root.as_posix()])
+
+
+def _wait_command(store: TrioStore, conv_id: str) -> str:
+    return _conversation_command(store, conv_id)
+
+
+def _cancel_command(store: TrioStore, conv_id: str) -> str:
+    return _conversation_command(store, conv_id, cancel=True)
 
 
 def _add_changed_paths(data: dict, paths: list[str], total: int) -> None:
@@ -160,7 +187,7 @@ def _add_changed_paths(data: dict, paths: list[str], total: int) -> None:
 def _warnings(warnings: list[str]) -> list[str]:
     bounded = [warning[:600] for warning in warnings[:MAX_RESULT_ITEMS]]
     if len(warnings) > MAX_RESULT_ITEMS:
-        bounded.append(f"{len(warnings) - MAX_RESULT_ITEMS} more warnings. See full status.")
+        bounded.append(f"{len(warnings) - MAX_RESULT_ITEMS} more warnings. See trio status --json.")
     return bounded
 
 
@@ -169,40 +196,49 @@ def _conversation_result(store: TrioStore, conv: ConversationRecord, *, full: bo
     summary = conv.last_summary if running or conv.error_code == ACCEPTANCE_FAILED else (
         conv.last_response.strip() or conv.last_summary
     )
-    if running and not row:
+    if conv.error_code == ACCEPTANCE_FAILED and not summary.startswith("ACCEPTANCE FAILED"):
+        summary = f"ACCEPTANCE FAILED. {summary}"
+    data = {"conv_id": conv.conv_id, "status": "running" if running and not full else conv.status}
+    if row:
+        data.update(harness=conv.harness, mode=conv.mode, summary=summary[:200])
+        data.update({key: value for key in ("error_code", "verdict") if (value := getattr(conv, key))})
+        return data
+    if running:
         summary = (
             f"Still running ({conv.harness}). Run wait_cmd in a background shell or call "
             "trio_status(wait_sec=110) before ending your turn."
         )
+        if conv.status == "queued" and conv.snapshot and not conv.worktree_path:
+            summary = f"Preparing worktree and {conv.snapshot} snapshot. {summary}"
+    fields = {
+        "error_code": conv.error_code, "error": conv.error, "verdict": conv.verdict,
+        "summary": summary[:600],
+        "diff_stat": conv.diff_stat if full else conv.diff_stat[:2400] if not running else "",
+        "warnings": _warnings(conv.warnings),
+    }
     if full:
-        data = conv.model_dump()
+        fields.update({key: getattr(conv, key) for key in (
+            "harness", "mode", "cwd", "worktree_path", "branch_name", "turn_count",
+            "last_response", "diff_excerpt", "updated_at",
+        )})
+        if conv.acceptance is not None:
+            fields["acceptance"] = conv.acceptance.model_dump()
+    data.update({key: value for key, value in fields.items() if value})
+    if full or not running:
+        _add_changed_paths(data, conv.changed_paths, len(conv.changed_paths))
+    data["response_path"] = str(store.response_path(conv.conv_id))
+    if running:
+        data.update(wait_cmd=_wait_command(store, conv.conv_id), cancel_cmd=_cancel_command(store, conv.conv_id))
+        data["command_shell"] = "powershell" if os.name == "nt" else "sh"
     else:
-        data = {"conv_id": conv.conv_id, "status": "running" if running else conv.status}
-        fields = {
-            "error_code": conv.error_code,
-            "error": conv.error,
-            "verdict": conv.verdict,
-            "summary": summary[:200 if row else 600],
-            "diff_stat": conv.diff_stat[:2400] if not row and not running else "",
-            "warnings": _warnings(conv.warnings + ([conv.escalation_advisory] if conv.escalation_advisory else [])),
-        }
-        data.update({key: value for key, value in fields.items() if value})
-        if row:
-            data.update(harness=conv.harness, mode=conv.mode)
-        elif not running:
-            _add_changed_paths(data, conv.changed_paths, len(conv.changed_paths))
-    if not row:
-        data["response_path"] = str(store.response_path(conv.conv_id))
-        if running:
-            data["wait_cmd"] = _wait_command(store, conv.conv_id)
-            if full:
-                tail = read_log_tail(store, conv, 10)
-                if tail:
-                    data["log_tail"] = tail[-2000:]
-    if not running and (conv.status in {"failed", "timeout"} or not conv.last_response.strip()):
+        if conv.resumable:
+            data["resumable"] = True
+        if retry_eligible(store, conv):
+            data["retryable"] = True
+    if full or (not running and (conv.status in {"failed", "timeout"} or not conv.last_response.strip())):
         tail = read_log_tail(store, conv, 20)
         if tail:
-            data["log_tail"] = tail if full else tail[-4000:]
+            data["log_tail"] = "\n".join(tail.splitlines()[-20:])[-4000:]
     return data
 
 
@@ -311,7 +347,7 @@ def trio_status(
     agents = []
     for harness in SUPPORTED_HARNESSES:
         installed = _find_agy_binary() if harness == "agy" else resolve_cli_command(harness, [])[1]
-        efforts = " ".join(f"{mode}={run_defaults(settings, mode, harness).effort}" for mode in MODES)
+        efforts = " ".join(f"{mode}={run_defaults(settings, mode, harness).effort or 'default'}" for mode in MODES)
         agents.append(f"{harness}: {'available' if installed else 'missing'}, web=yes, {efforts}")
     rows = [
         _conversation_result(store, refresh_worker_status(store, conv), row=True)
@@ -354,7 +390,7 @@ def trio_apply(
     warnings = result.get("warnings", []) + [
         f"{item['path']}: {item['reason']}" for item in ignored.get("refused", [])
     ]
-    if violations := result.get("write_set_violations"):
+    if violations := result.get("unsafe_paths"):
         warnings.append(f"Affected paths: {', '.join(violations[:MAX_RESULT_ITEMS])}")
         if result.get("hint"):
             warnings.append(result["hint"])

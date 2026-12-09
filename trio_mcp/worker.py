@@ -5,13 +5,18 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 import traceback
 from pathlib import Path
 
 from trio_mcp.adapters.process import ORIGINAL_PYTHONPATH
 from trio_mcp.housekeeping import start_auto_gc
-from trio_mcp.relay import _execute_turn, _remove_worker_temp, finish_background_job, write_job_file
-from trio_mcp.store import TrioStore, utc_now_iso
+from trio_mcp.delivery import _needs_worktree_prep, _prepare_dispatch_worktree
+from trio_mcp.runner import (
+    _execute_turn,
+    _remove_worker_temp, finish_background_job, write_job_file,
+)
+from trio_mcp.store import IN_PROGRESS, TrioStore, reject_legacy_blocks, utc_now_iso
 
 
 def run_background_job(repo_root: Path, conv_id: str, job_file: Path, adapter_override=None) -> int:
@@ -20,10 +25,19 @@ def run_background_job(repo_root: Path, conv_id: str, job_file: Path, adapter_ov
     try:
         store = TrioStore(repo_root)
         conv = store.get_conversation(conv_id)
+        reject_legacy_blocks(conv)
         job = json.loads(job_file.read_text(encoding="utf-8"))
         if not isinstance(job, dict):
             raise ValueError(f"Expected a job object in {job_file}")
         payload = job
+        # Publish the PID before taking the potentially long preparation transaction.
+        # Otherwise the launcher can block behind preparation while setting the PID.
+        deadline = time.monotonic() + 10
+        while payload.get("await_launch") and conv.pid is None and conv.status in IN_PROGRESS:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Background launcher did not publish the worker PID.")
+            time.sleep(0.01)
+            conv = store.get_conversation(conv_id)
         mode = payload.get("mode", conv.mode)
         conv.run_id = payload["run_id"]
         conv.cwd = payload["cwd"]
@@ -31,18 +45,24 @@ def run_background_job(repo_root: Path, conv_id: str, job_file: Path, adapter_ov
         conv.model = payload.get("model")
         conv.effort = payload.get("effort")
         conv.timeout_sec = payload.get("timeout_sec")
-        conv.review_key = payload.get("review_key") or conv.review_key
         if mode != "reply" and conv.original_prompt is None:
             conv.original_prompt = payload["prompt"]
         with store.write_transaction():
-            if store.get_conversation(conv_id).error_code == "cancelled":
+            latest = store.get_conversation(conv_id)
+            if (
+                latest.error_code == "cancelled" or latest.status not in IN_PROGRESS
+                or (latest.run_id is not None and latest.run_id != conv.run_id)
+            ):
                 return 1
+            if _needs_worktree_prep(conv):
+                _prepare_dispatch_worktree(store, conv)
             conv.status = "running"
             conv.pid = os.getpid()
             conv.updated_at = utc_now_iso()
-            conv.last_summary = f"Running in background ({conv.harness}, effort={conv.effort})..."
+            conv.last_summary = f"Running in background ({conv.harness})..."
             store.save_conversation(conv)
         payload["status"] = "running"
+        payload["cwd"] = conv.cwd
         write_job_file(job_file, payload)
         if mode == "dispatch" and adapter_override is None:
             start_auto_gc(store.repo_root)
@@ -72,12 +92,15 @@ def run_background_job(repo_root: Path, conv_id: str, job_file: Path, adapter_ov
     finally:
         if conv is not None:
             _remove_worker_temp(store, conv_id)
-    try:
-        store.write_response(conv)
-    except OSError:
-        traceback.print_exc()
-    finish_background_job(store, conv, job_file, payload)
-    store.save_conversation(conv)
+    with store.write_transaction():
+        if store.get_conversation(conv_id).error_code == "cancelled":
+            return 1
+        try:
+            store.write_response(conv)
+        except OSError:
+            traceback.print_exc()
+        finish_background_job(store, conv, job_file, payload)
+        store.save_conversation(conv)
     return 0 if conv.status == "done" else 1
 
 

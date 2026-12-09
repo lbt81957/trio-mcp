@@ -5,7 +5,7 @@
 **Success criteria**:
 - `trio doctor --json` returns exit code `0` and `"ok": true` (Git + at least two of `claude`, `codex`, `agy` are `OK`).
 - `trio` is registered in the host's MCP config and exposes the five [MCP tools](../README.md#mcp-tools).
-- A smoke test via `trio ask --json` exits `0` with `turn.ok == true` and `turn.response_text` containing `TRIO_SMOKE_OK`.
+- The host loads all five MCP tools; a smoke test through its loaded `trio_ask` tool completes with `status="done"` and a response containing `TRIO_SMOKE_OK`.
 
 **Guardrails**:
 - NEVER run `login` or auth flows on the user's behalf; only report `NO_AUTH` / `MISSING` and ask the user to sign in manually.
@@ -58,16 +58,21 @@
 ### Step 6 — Check the Host Tool Timeout
 Ask, dispatch and reply wait up to 50 seconds by default. For hosts with a shorter timeout, set `sync_wait_sec` in trio's TOML. For hosts that use long status waits, give the tool call enough time for the requested wait (up to 110 seconds).
 
+Configuration is layered from `~/.trio-mcp/roles.toml` and `<repo>/.trio/roles.toml`. Optional `model`, `effort`, and `timeout_sec` settings live under `[ask.<harness>]`, `[review.<harness>]`, or `[dispatch.<harness>]`. Omit `effort` to use the native CLI default. Use `trio roles` to inspect defaults.
+
 ### Step 7 — Smoke Test Peer Relay
 - **RUN**: Pick a healthy harness other than the current host (e.g., inside Claude Code, test `codex` or `agy`):
   ```bash
-  trio ask "Reply with exactly TRIO_SMOKE_OK" --to <peer> --clean --repo <git-repo-path> --json
+  trio ask "Reply with exactly TRIO_SMOKE_OK" --to <peer> --repo <git-repo-path> --json
   ```
 - **EXPECT**: Exit code `0`, JSON has `turn.ok == true` and `turn.response_text` contains `TRIO_SMOKE_OK`.
 - **IF FAIL**: Read `<repo>/.trio/logs/ask_*.stderr.log` and report the exact error.
 
 ### Step 8 — Reload & Verify Tool Discovery
-- **ACTION**: Reload the host and verify the five [MCP tools](../README.md#mcp-tools). Call `trio_status` to see the available agents.
+- **ACTION**: Reload the host or open a new chat, then inspect its loaded tools for all five [MCP tools](../README.md#mcp-tools).
+- **RUN THROUGH THE HOST'S MCP TOOLS**: Call `trio_status(repo_path="<repo-path>")`, then `trio_ask(prompt="Reply with exactly TRIO_SMOKE_OK", to="<healthy-peer>", repo_path="<repo-path>")`. If queued or running, use `wait_cmd` in the indicated `command_shell` or poll `trio_status(conv_id="<id>", wait_sec=110, repo_path="<repo-path>")` until terminal. Use `cancel_cmd` in the same shell, or `trio cancel ID --repo <repo-path>`, to stop the run.
+- **EXPECT**: Status reports the intended repository and available agents; the ask completes with `status="done"` and `summary` (or `last_response` from `full=true` status) containing `TRIO_SMOKE_OK`.
+- **IF FAIL**: Missing tools, connection errors, or a failed smoke test -> **STOP** and report the host error. The Step 7 CLI smoke test alone does not verify host registration or tool loading.
 
 ### Step 9 — Final Report Template
 Report concisely using this structure:
@@ -75,8 +80,8 @@ Report concisely using this structure:
 trio-mcp version : ...
 Doctor summary   : git=..., claude=..., codex=..., agy=...
 Registered hosts : ...
-Smoke test       : <peer> -> turn.ok=true/false
-Next step        : Reload / open a new chat in <host> to activate the five trio MCP tools.
+Host MCP test    : five tools loaded; <peer> -> status=done/failed
+Next step        : Ready, or the exact unresolved host/tool error.
 ```
 
 ---
@@ -95,6 +100,7 @@ Next step        : Reload / open a new chat in <host> to activate the five trio 
 | `trio: command not found` | `.venv/Scripts` (or `bin`) not in `PATH` | Use full path to `.venv/Scripts/trio.exe` or add it to `PATH` |
 | Host times out waiting for a worker | The host timeout is shorter than the wait | Reduce `sync_wait_sec` for launches or `wait_sec` for status |
 | `agy` fails with auth / `NO_AUTH` | Antigravity IDE not signed in | Sign in via Antigravity IDE; `trio` already strips `ANTIGRAVITY_*` env vars in child processes |
-| `error_code: "permission_denied"` on Windows dispatch | Native Windows Claude Code lacks OS write sandbox | Use the default harness (`codex`), run in WSL2, or use CLI `--allow-unsandboxed-write` |
-| Background worker stuck in `running` | Host rebooted or worker killed | Run `trio status` — dead PIDs are updated to `status="failed"` with `orphaned` noted in `error` |
+| `error_code: "permission_denied"` on Windows dispatch | Direct Claude/agy writes were explicitly disabled; their native Windows CLIs have no OS write sandbox | Direct writes are allowed by default with a warning. Check `[dispatch]` and `[dispatch.<harness>]` in `roles.toml`; set `allow_unsandboxed_write = false` to opt out. Use Codex or WSL2 when OS write isolation is required. |
+| Background worker stuck in `running` | Host rebooted or worker killed | Use `trio cancel ID` to stop a live worker. `trio status` shows dead PIDs as `status="failed"` with `orphaned` noted in `error` |
 | `trio cleanup` refuses to delete | Dirty files or unmerged commits ahead of `base_sha` & `HEAD` | Merge or inspect via `trio diff <wrk_id>`, then pass `--force` (`force=true`) to discard |
+| Repository state uses too much disk space | Finished runs and old worktrees remain | Preview local cleanup with `trio gc --repo PATH`, then add `--apply` to execute it |

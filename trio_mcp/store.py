@@ -1,4 +1,4 @@
-"""Minimal SQLite state store for trio-mcp conversations and review rounds."""
+"""Minimal SQLite state store for trio-mcp conversations."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field, computed_field
+
+from trio_mcp.workspace import canonical_repo
 
 
 IN_PROGRESS = {"queued", "running"}
@@ -31,8 +33,8 @@ class AcceptanceResult(BaseModel):
 
 
 _DISPATCH_FIELDS = {
-    "snapshot", "snapshot_sha", "snapshot_overlay_hash", "snapshot_skipped_paths", "write_set", "write_mode",
-    "changed_paths", "block_paths", "pending_ignored_paths", "write_set_violations", "warnings", "acceptance",
+    "snapshot", "snapshot_sha", "snapshot_overlay_hash", "snapshot_skipped_paths",
+    "changed_paths", "pending_ignored_paths", "warnings", "acceptance",
     "extra_read_dirs", "diff_status",
 }
 
@@ -40,7 +42,6 @@ _DISPATCH_FIELDS = {
 class ConversationRecord(BaseModel):
     conv_id: str
     harness: str
-    role: str | None = None
     mode: str  # ask | dispatch | review
     remote_session_id: str | None = None
     cwd: str
@@ -50,27 +51,23 @@ class ConversationRecord(BaseModel):
     model: str | None = None
     timeout_sec: int | None = None
     base_sha: str | None = None
-    clean_context: bool = False
     turn_count: int = 1
     status: ConversationStatus = "done"
     cleaned: bool = False
     pid: int | None = None
     run_id: str | None = None
     original_prompt: str | None = Field(default=None, exclude=True, repr=False)
-    review_key: str | None = Field(default=None, exclude=True)
     retry_of: str | None = None
     allow_unsandboxed_write: bool = Field(default=False, exclude=True)
     snapshot: Literal["head", "working"] | None = None
     snapshot_sha: str | None = None
     snapshot_overlay_hash: str | None = None
     snapshot_skipped_paths: list[str] = Field(default_factory=list)
-    write_set: list[str] | None = None
-    write_mode: Literal["direct", "blocks"] = "direct"
+    # Read compatibility only; new dispatches never select a write protocol.
+    write_mode: str = Field(default="direct", exclude=True, repr=False)
     extra_read_dirs: list[str] = Field(default_factory=list)
     changed_paths: list[str] = Field(default_factory=list)
-    block_paths: list[str] = Field(default_factory=list)
     pending_ignored_paths: list[str] = Field(default_factory=list, repr=False)
-    write_set_violations: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     accept_cmd: str | list[str] | None = Field(default=None, exclude=True)
     acceptance: AcceptanceResult | None = None
@@ -84,8 +81,6 @@ class ConversationRecord(BaseModel):
     error: str | None = None
     error_code: str | None = None
     verdict: str | None = None
-    revise_count: int = 0
-    escalation_advisory: str | None = None
     created_at: str
     updated_at: str
 
@@ -93,8 +88,16 @@ class ConversationRecord(BaseModel):
     @property
     def resumable(self) -> bool:
         return bool(
-            self.remote_session_id and not self.cleaned
+            self.remote_session_id and self.write_mode != "blocks" and not self.cleaned and self.error_code != "cancelled"
             and self.status not in IN_PROGRESS and Path(self.cwd).is_dir()
+        )
+
+
+def reject_legacy_blocks(conv: ConversationRecord) -> None:
+    if conv.write_mode == "blocks":
+        raise ValueError(
+            'write_mode="blocks" has been removed. This legacy conversation cannot be continued or retried. '
+            "Submit a new dispatch after explicitly reviewing direct-write permissions."
         )
 
 
@@ -102,7 +105,7 @@ class TrioStore:
     """SQLite persistence under <repo>/.trio/state.db."""
 
     def __init__(self, repo_root: Path, *, read_only: bool = False):
-        self.repo_root = Path(repo_root).resolve()
+        self.repo_root = canonical_repo(repo_root)
         self.trio_dir = self.repo_root / ".trio"
         self.db_path = self.trio_dir / "state.db"
         self.logs_dir = self.trio_dir / "logs"
@@ -216,7 +219,6 @@ class TrioStore:
                 CREATE TABLE IF NOT EXISTS conversations (
                     conv_id TEXT PRIMARY KEY,
                     harness TEXT NOT NULL,
-                    role TEXT,
                     mode TEXT NOT NULL,
                     remote_session_id TEXT,
                     cwd TEXT NOT NULL,
@@ -226,7 +228,6 @@ class TrioStore:
                     model TEXT,
                     timeout_sec INTEGER,
                     base_sha TEXT,
-                    clean_context INTEGER NOT NULL DEFAULT 0,
                     turn_count INTEGER NOT NULL DEFAULT 1,
                     status TEXT NOT NULL DEFAULT 'done',
                     pid INTEGER,
@@ -237,15 +238,7 @@ class TrioStore:
                     diff_excerpt TEXT NOT NULL DEFAULT '',
                     error TEXT,
                     verdict TEXT,
-                    revise_count INTEGER NOT NULL DEFAULT 0,
-                    escalation_advisory TEXT,
                     created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS review_rounds (
-                    review_key TEXT PRIMARY KEY,
-                    revise_count INTEGER NOT NULL DEFAULT 0,
                     updated_at TEXT NOT NULL
                 );
                 """
@@ -253,9 +246,8 @@ class TrioStore:
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(conversations)")}
             for name, kind in (
                 ("effort", "TEXT"), ("model", "TEXT"), ("timeout_sec", "INTEGER"), ("base_sha", "TEXT"),
-                ("run_id", "TEXT"), ("verdict", "TEXT"), ("revise_count", "INTEGER NOT NULL DEFAULT 0"),
-                ("escalation_advisory", "TEXT"),
-                ("original_prompt", "TEXT"), ("review_key", "TEXT"), ("retry_of", "TEXT"),
+                ("run_id", "TEXT"), ("verdict", "TEXT"),
+                ("original_prompt", "TEXT"), ("retry_of", "TEXT"),
                 ("cleaned", "INTEGER NOT NULL DEFAULT 0"),
                 ("allow_unsandboxed_write", "INTEGER NOT NULL DEFAULT 0"),
                 ("dispatch_details", "TEXT"),
@@ -264,10 +256,6 @@ class TrioStore:
                 if name not in columns:
                     conn.execute(f"ALTER TABLE conversations ADD COLUMN {name} {kind}")
 
-            review_columns = {row["name"] for row in conn.execute("PRAGMA table_info(review_rounds)")}
-            if "diff_hash" in review_columns:
-                # Old content hashes cannot be mapped to a conversation or review root.
-                conn.execute("ALTER TABLE review_rounds RENAME COLUMN diff_hash TO review_key")
         stat = self.db_path.stat()
         _INITIALIZED_DBS[self.db_path] = (stat.st_dev, stat.st_ino, stat.st_ctime_ns)
         _INITIALIZED_DB_CONTENTS[self.db_path] = (stat.st_mtime_ns, stat.st_size)
@@ -295,17 +283,16 @@ class TrioStore:
             result = conn.execute(
                 """
                 INSERT INTO conversations (
-                    conv_id, harness, role, mode, remote_session_id, cwd,
+                    conv_id, harness, mode, remote_session_id, cwd,
                     worktree_path, branch_name, effort, model, timeout_sec, base_sha,
-                    clean_context, turn_count,
+                    turn_count,
                     status, pid, run_id, last_summary, last_response, diff_stat,
-                    diff_excerpt, error, verdict, revise_count, escalation_advisory, created_at, updated_at,
-                    original_prompt, review_key, retry_of, cleaned, allow_unsandboxed_write, dispatch_details, error_code,
+                    diff_excerpt, error, verdict, created_at, updated_at,
+                    original_prompt, retry_of, cleaned, allow_unsandboxed_write, dispatch_details, error_code,
                     applied_at, applied_patch_hash
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(conv_id) DO UPDATE SET
                     harness=excluded.harness,
-                    role=excluded.role,
                     mode=excluded.mode,
                     remote_session_id=excluded.remote_session_id,
                     cwd=excluded.cwd,
@@ -315,7 +302,6 @@ class TrioStore:
                     model=excluded.model,
                     timeout_sec=excluded.timeout_sec,
                     base_sha=excluded.base_sha,
-                    clean_context=excluded.clean_context,
                     turn_count=excluded.turn_count,
                     status=excluded.status,
                     pid=CASE WHEN excluded.run_id IS NOT conversations.run_id THEN excluded.pid
@@ -328,11 +314,8 @@ class TrioStore:
                     error=excluded.error,
                     error_code=excluded.error_code,
                     verdict=excluded.verdict,
-                    revise_count=excluded.revise_count,
-                    escalation_advisory=excluded.escalation_advisory,
                     updated_at=excluded.updated_at,
                     original_prompt=excluded.original_prompt,
-                    review_key=excluded.review_key,
                     retry_of=excluded.retry_of,
                     cleaned=excluded.cleaned,
                     allow_unsandboxed_write=excluded.allow_unsandboxed_write,
@@ -345,7 +328,6 @@ class TrioStore:
                 (
                     conv.conv_id,
                     conv.harness,
-                    conv.role,
                     conv.mode,
                     conv.remote_session_id,
                     conv.cwd,
@@ -355,7 +337,6 @@ class TrioStore:
                     conv.model,
                     conv.timeout_sec,
                     conv.base_sha,
-                    1 if conv.clean_context else 0,
                     conv.turn_count,
                     conv.status,
                     conv.pid,
@@ -366,17 +347,15 @@ class TrioStore:
                     conv.diff_excerpt,
                     conv.error,
                     conv.verdict,
-                    conv.revise_count,
-                    conv.escalation_advisory,
                     conv.created_at,
                     conv.updated_at,
                     conv.original_prompt,
-                    conv.review_key,
                     conv.retry_of,
                     conv.cleaned,
                     conv.allow_unsandboxed_write,
-                    json.dumps({**conv.model_dump(include=_DISPATCH_FIELDS), "accept_cmd": conv.accept_cmd})
-                    if conv.mode == "dispatch" else None,
+                    json.dumps({**conv.model_dump(include=_DISPATCH_FIELDS), "accept_cmd": conv.accept_cmd,
+                                **({"write_mode": "blocks"} if conv.write_mode == "blocks" else {})})
+                    if conv.mode == "dispatch" or conv.write_mode == "blocks" else None,
                     conv.error_code,
                     conv.applied_at,
                     conv.applied_patch_hash,
@@ -392,44 +371,16 @@ class TrioStore:
         status = {"active": "done", "cleaned": "done"}.get(row["status"], row["status"])
         if status == "failed" and "[trio-mcp] Process timed out after " in (row["error"] or ""):
             status = "timeout"
-        return ConversationRecord(
-            conv_id=row["conv_id"],
-            harness=row["harness"],
-            role=row["role"],
-            mode=row["mode"],
-            remote_session_id=row["remote_session_id"],
-            cwd=row["cwd"],
-            worktree_path=row["worktree_path"],
-            branch_name=row["branch_name"],
-            effort=row.get("effort"),
-            model=row.get("model"),
-            timeout_sec=row.get("timeout_sec"),
-            base_sha=row.get("base_sha"),
-            applied_at=row.get("applied_at"),
-            applied_patch_hash=row.get("applied_patch_hash"),
-            clean_context=bool(row["clean_context"]),
-            turn_count=row["turn_count"],
-            status=status,
-            cleaned=bool(row.get("cleaned")) or row["status"] == "cleaned",
-            pid=row["pid"],
-            run_id=row.get("run_id"),
-            original_prompt=row.get("original_prompt"),
-            review_key=row.get("review_key"),
-            retry_of=row.get("retry_of"),
-            allow_unsandboxed_write=bool(row.get("allow_unsandboxed_write")),
-            last_summary=row["last_summary"],
-            last_response=row["last_response"],
-            diff_stat=row["diff_stat"],
-            diff_excerpt=row["diff_excerpt"],
-            error=row["error"],
-            error_code=row.get("error_code"),
-            verdict=row.get("verdict"),
-            revise_count=row.get("revise_count", 0),
-            escalation_advisory=row.get("escalation_advisory"),
-            created_at=row["created_at"],
-            updated_at=row["updated_at"],
-            **json.loads(row.get("dispatch_details") or "{}"),
-        )
+        # Older databases may carry retired columns or JSON fields. Pydantic ignores
+        # those extras; retain only the old write mode to prevent unsafe session replay.
+        legacy = json.loads(row.get("data") or "{}")
+        details = json.loads(row.get("dispatch_details") or "{}")
+        data = legacy | row | details
+        if any(source.get("write_mode") == "blocks" for source in (legacy, row, details)):
+            data["write_mode"] = "blocks"
+        data["status"] = status
+        data["cleaned"] = bool(row.get("cleaned")) or row["status"] == "cleaned"
+        return ConversationRecord.model_validate(data)
 
     def get_conversation(self, conv_id: str) -> ConversationRecord:
         with self._read_connection() as conn:
@@ -497,31 +448,3 @@ class TrioStore:
         path = self.response_path(conv.conv_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(conv.last_response, encoding="utf-8", newline="")
-
-    def record_review_outcome(self, review_key: str, verdict: str) -> int:
-        """Increment revise_count on REVISE, reset on PASS, and return current revise_count."""
-        self._ensure_initialized()
-        increment = int(verdict.strip().upper() == "REVISE")
-        with closing(self._connect()) as conn, conn:
-            row = conn.execute(
-                """
-                INSERT INTO review_rounds (review_key, revise_count, updated_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(review_key) DO UPDATE SET
-                    revise_count=CASE WHEN excluded.revise_count = 1
-                        THEN review_rounds.revise_count + 1 ELSE 0 END,
-                    updated_at=excluded.updated_at
-                RETURNING revise_count
-                """,
-                (review_key, increment, utc_now_iso()),
-            ).fetchone()
-        return int(row["revise_count"])
-
-    def get_revise_count(self, review_key: str) -> int:
-        self._ensure_initialized()
-        with closing(self._connect()) as conn:
-            row = conn.execute(
-                "SELECT revise_count FROM review_rounds WHERE review_key = ?",
-                (review_key,),
-            ).fetchone()
-        return int(row["revise_count"]) if row else 0

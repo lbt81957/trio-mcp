@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from typing import Optional
 
@@ -26,16 +27,14 @@ from trio_mcp.relay import (
     ACCEPTANCE_FAILED,
     apply_worktree,
     ask_peer,
-    cancel_conversation,
     cleanup_worktree,
     dispatch_peer,
-    get_worktree_diff,
-    refresh_worker_status,
     reply_peer,
     retry_peer,
     review_diff,
-    wait_for_conversation,
 )
+from trio_mcp.runner import cancel_conversation, refresh_worker_status, wait_for_conversation
+from trio_mcp.delivery import get_worktree_diff
 from trio_mcp.store import IN_PROGRESS, TrioStore
 from trio_mcp.workspace import git_environment
 
@@ -83,11 +82,10 @@ def roles(
     table.add_column("Mode", style="bold")
     table.add_column("Harness")
     table.add_column("Effort")
-    table.add_column("Clean Ctx")
     table.add_column("Timeout")
     for mode, presets in active.items():
         for harness, cfg in presets.items():
-            table.add_row(mode, harness, cfg.effort, str(cfg.clean_context), f"{cfg.timeout_sec}s")
+            table.add_row(mode, harness, cfg.effort or "default", f"{cfg.timeout_sec}s")
     console.print(table)
 
 
@@ -146,7 +144,6 @@ def ask(
     effort: Optional[str] = typer.Option(None, "--effort", help="Reasoning effort override."),
     model: Optional[str] = typer.Option(None, "--model", help="Optional model override."),
     timeout: Optional[int] = typer.Option(None, "--timeout", min=1, help="Worker timeout in seconds."),
-    clean: Optional[bool] = typer.Option(None, "--clean/--no-clean", help="Isolate cwd in an empty dir (zero codebase bias)."),
     json_out: bool = typer.Option(False, "--json", help="Print JSON output."),
 ) -> None:
     """Ask another harness in read-only mode and print a resumable conv_id."""
@@ -159,7 +156,6 @@ def ask(
         effort=effort,
         model=model,
         timeout_sec=timeout,
-        clean_context=clean,
     )
     if json_out:
         typer.echo(out.model_dump_json(indent=2))
@@ -169,7 +165,6 @@ def ask(
     t = out.turn
     console.print(
         f"[bold]conv_id:[/bold] {c.conv_id}  [bold]harness:[/bold] {c.harness}  "
-        f"[bold]clean_context:[/bold] {c.clean_context}  "
         f"[bold]session:[/bold] {c.remote_session_id or '-'}"
     )
     if t and t.ok:
@@ -233,8 +228,6 @@ def dispatch(
         help="Allow direct Windows writes for Claude and Antigravity (default with a warning).",
     ),
     snapshot: str = typer.Option("head", "--snapshot", help="Start from head or include working changes."),
-    write_set: Optional[list[str]] = typer.Option(None, "--write-set", help="Allowed write glob. Repeat to add paths."),
-    write_mode: Optional[str] = typer.Option(None, "--write-mode", help="Direct edits or read-only file blocks."),
     accept_cmd: Optional[str] = typer.Option(None, "--accept-cmd", help="Host command to run in the worker directory."),
     extra_read_dir: Optional[list[str]] = typer.Option(
         None, "--extra-read-dir", help="Absolute read-only input directory for Claude file tools. Repeat to add paths.",
@@ -255,8 +248,6 @@ def dispatch(
         background=bg,
         allow_unsandboxed_write=allow_unsandboxed_write,
         snapshot=snapshot,
-        write_set=write_set or None,
-        write_mode=write_mode,
         accept_cmd=accept_cmd,
         extra_read_dirs=extra_read_dir or None,
     )
@@ -319,9 +310,7 @@ def review(
         typer.echo(out.model_dump_json(indent=2))
         raise typer.Exit(0 if (out.verdict == "PASS") else 1)
 
-    console.print(f"[bold]Verdict:[/bold] {out.verdict}  [bold]harness:[/bold] {out.conversation.harness}  [bold]revise_count:[/bold] {out.revise_count}")
-    if out.escalation_advisory:
-        console.print(f"[yellow]{escape(out.escalation_advisory)}[/yellow]")
+    console.print(f"[bold]Verdict:[/bold] {out.verdict}  [bold]harness:[/bold] {out.conversation.harness}")
     console.print(escape(out.conversation.last_response))
 
 
@@ -445,15 +434,13 @@ def diff(
 def apply(
     conv_id: str = typer.Argument(..., help="Worker conv_id (wrk_*)."),
     repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
-    allow_outside: bool = typer.Option(False, "--allow-outside", help="Allow writes outside the worker's write set."),
     include_ignored: Optional[list[str]] = typer.Option(None, "--include-ignored", help="Copy ignored files matching this repo-relative glob. Repeatable."),
     overwrite_ignored: bool = typer.Option(False, "--overwrite-ignored", help="Replace differing ignored outputs at the destination."),
 ) -> None:
     """Apply a finished worker's patch to the caller's working tree."""
     try:
         result = apply_worktree(
-            TrioStore(repo), conv_id, allow_outside=allow_outside,
-            include_ignored=include_ignored or None, overwrite_ignored=overwrite_ignored,
+            TrioStore(repo), conv_id, include_ignored=include_ignored or None, overwrite_ignored=overwrite_ignored,
         )
     except (KeyError, OSError, RuntimeError, ValueError) as exc:
         console.print(f"[red]Error:[/red] {escape(str(exc))}")
@@ -486,13 +473,12 @@ def gc(
     include_unapplied: bool = typer.Option(False, "--include-unapplied", help="Include old worktrees with unapplied changes."),
     prune_db: bool = typer.Option(False, "--prune-db", help="Drop expired conversation rows with no remaining artifacts."),
     json_out: bool = typer.Option(False, "--json", help="Print JSON output."),
-    external: bool = typer.Option(False, "--external", help="Include external harness sessions recorded by this repository."),
 ) -> None:
     """Preview or reclaim expired worktrees and other trio state."""
     try:
         result = collect_garbage(
             repo, older_than_days=older_than_days, apply=apply_changes,
-            include_unapplied=include_unapplied, prune_db=prune_db, external=external,
+            include_unapplied=include_unapplied, prune_db=prune_db,
         )
     except (OSError, RuntimeError, ValueError) as exc:
         result = {"ok": False, "errors": [str(exc)]}
@@ -511,8 +497,6 @@ def gc(
                 items = [escape(item) for item in stats.get("items", [])]
                 if stats.get("omitted"):
                     items.append(f"and {stats['omitted']} more")
-                if stats.get("busy_agy_sessions"):
-                    items.append(f"Retained {stats['busy_agy_sessions']} agy session(s) with SQLite sidecars")
                 table.add_row("\n".join([label, *items]), str(stats["count"]), f"{stats['bytes']:,}")
             table.add_row("Total", str(result["total"]["count"]), f"{result['total']['bytes']:,}")
             console.print(table)
@@ -528,6 +512,48 @@ def mcp() -> None:
     from trio_mcp.mcp_server import run_mcp_server
 
     run_mcp_server()
+
+
+def _register_mcp_cli(target: str, name: str, exe: str, args: list[str]) -> None:
+    """Replace a user registration, restoring the exact config if either CLI step fails."""
+    if target == "claude":
+        path = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home())) / ".claude.json"
+        scope = ["-s", "user"]
+    else:
+        path = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "config.toml"
+        scope = []
+    backup = path.read_bytes() if path.exists() else None
+    config = (json.loads(backup) if target == "claude" else tomllib.loads(backup.decode("utf-8"))) if backup else {}
+    if not isinstance(config, dict):
+        raise ValueError(f"Expected a configuration object in {path}")
+    registrations = config.get("mcpServers" if target == "claude" else "mcp_servers", {})
+    if not isinstance(registrations, dict):
+        raise ValueError(f"Expected an MCP registration table in {path}")
+
+    def run(arguments: list[str]) -> None:
+        argv, _ = resolve_cli_command(target, ["mcp", *arguments])
+        if not argv:
+            raise RuntimeError(f"{target} binary not found in PATH")
+        result = subprocess.run(
+            argv, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+            creationflags=CREATE_NO_WINDOW, timeout=30,
+        )
+        if result.returncode:
+            raise RuntimeError((result.stderr or result.stdout).strip() or f"{target} exited {result.returncode}")
+
+    try:
+        if name in registrations:
+            run(["remove", *scope, name])
+        run(["add", *scope, name, "--", exe, *args])
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        try:
+            if backup is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(backup)
+        except OSError as restore_error:
+            raise RuntimeError(f"{exc}. Could not restore {path}: {restore_error}") from exc
+        raise RuntimeError(f"{exc}. Previous configuration restored: {path}") from exc
 
 
 @app.command("setup-mcp")
@@ -562,51 +588,26 @@ def setup_mcp(
         console.print("\nRun again with [bold]--apply[/bold] to register automatically.")
         return
 
-    if "antigravity" in targets:
-        ag_path = Path.home() / ".gemini" / "config" / "mcp_config.json"
-        ag_path.parent.mkdir(parents=True, exist_ok=True)
-        existing: dict = {}
-        if ag_path.exists() and ag_path.read_text(encoding="utf-8").strip():
-            existing = json.loads(ag_path.read_text(encoding="utf-8"))
-        servers = existing.setdefault("mcpServers", {})
-        servers[name] = {"command": exe, "args": args}
-        ag_path.write_text(json.dumps(existing, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        console.print(f"[green]OK[/green] Antigravity updated: {ag_path}")
-
-    if "claude" in targets:
-        # Remove old entry first if re-registering idempotently
-        rm_argv, _ = resolve_cli_command("claude", ["mcp", "remove", "-s", "user", name])
-        if rm_argv:
-            subprocess.run(rm_argv, capture_output=True, text=True, check=False, creationflags=CREATE_NO_WINDOW)
-        add_argv, _ = resolve_cli_command("claude", ["mcp", "add", "-s", "user", name, "--", exe, *args])
-        if not add_argv:
-            console.print("[red]FAILED[/red] claude binary not found in PATH")
-        else:
-            p = subprocess.run(
-                add_argv, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
-                creationflags=CREATE_NO_WINDOW,
-            )
-            if p.returncode == 0:
-                console.print(f"[green]OK[/green] Claude Code registered '{name}' (scope=user)")
+    failed = False
+    for target_name in targets:
+        try:
+            if target_name == "antigravity":
+                ag_path = Path.home() / ".gemini" / "config" / "mcp_config.json"
+                ag_path.parent.mkdir(parents=True, exist_ok=True)
+                text = ag_path.read_text(encoding="utf-8") if ag_path.exists() else ""
+                existing = json.loads(text) if text.strip() else {}
+                if not isinstance(existing, dict) or not isinstance(existing.get("mcpServers", {}), dict):
+                    raise ValueError(f"Expected an MCP configuration object in {ag_path}")
+                existing.setdefault("mcpServers", {})[name] = {"command": exe, "args": args}
+                ag_path.write_text(json.dumps(existing, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             else:
-                console.print(f"[red]FAILED[/red] Claude Code: {escape((p.stderr or p.stdout).strip())}")
-
-    if "codex" in targets:
-        rm_argv, _ = resolve_cli_command("codex", ["mcp", "remove", name])
-        if rm_argv:
-            subprocess.run(rm_argv, capture_output=True, text=True, check=False, creationflags=CREATE_NO_WINDOW)
-        add_argv, _ = resolve_cli_command("codex", ["mcp", "add", name, "--", exe, *args])
-        if not add_argv:
-            console.print("[red]FAILED[/red] codex binary not found in PATH")
-        else:
-            p = subprocess.run(
-                add_argv, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
-                creationflags=CREATE_NO_WINDOW,
-            )
-            if p.returncode == 0:
-                console.print(f"[green]OK[/green] Codex registered '{name}'")
-            else:
-                console.print(f"[red]FAILED[/red] Codex: {escape((p.stderr or p.stdout).strip())}")
+                _register_mcp_cli(target_name, name, exe, args)
+            console.print(f"[green]OK[/green] {target_name} registered '{name}'")
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+            failed = True
+            console.print(f"[red]FAILED[/red] {target_name}: {escape(str(exc))}")
+    if failed:
+        raise typer.Exit(1)
 
 
 if __name__ == "__main__":

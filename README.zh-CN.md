@@ -79,9 +79,9 @@ trio_status("wrk_ab12cd34", wait_sec=30, full=True)
 trio_apply("wrk_ab12cd34", include_ignored=["results/**"])
 ```
 
-- **默认与路由**：默认使用 `codex`，也可指定 `to="claude"` 或 `to="agy"`。相对路径以 `repo_path` 为准——默认从 MCP 宿主工作区根目录中选取第一个位于 Git 仓库内的目录并定位到仓库顶层，找不到时回退到服务器当前目录，并在响应的 `repo` 字段返回绝对路径。
-- **独立审查**：`review` 接受单个任务 ID、文件路径或两者的列表；传 `[]` 可审查整个仓库的 diff。审查返回 `PASS`、`REVISE` 或 `UNKNOWN`。同一目标连续两次收到 `REVISE` 时，会提示交由人工判断。
-- **不阻塞与省上下文**：咨询、派发和续聊默认最多等待 50 秒。未完成时可在后台 shell 执行返回的 `wait_cmd`，或调用 `trio_status` 单次等待最多 110 秒。`trio_status` 默认只返回简要摘要，失败或空回复会附带日志尾部；传 `full=True` 可查看完整回复和 diff，`response_path` 指向落盘的 Markdown 文件。
+- **默认与路由**：默认使用 `codex`，也可指定 `to="claude"` 或 `to="agy"`。相对路径以 `repo_path` 为准——省略或传 `"."` 时，优先取 MCP 宿主工作区根目录中唯一的 Git 顶层目录（存在多个 Git 仓库时要求显式指定 `repo_path`），其次取 `TRIO_DEFAULT_REPO`，再其次取服务端当前目录所属 Git 顶层（不静默落入无关的非 Git 目录）。显式传入 Git 子目录也会统一规范化为仓库顶层，并在响应 `repo` 字段返回。
+- **独立审查**：`review` 接受单个任务 ID、文件路径或两者的列表；传 `[]` 可审查整个仓库的 diff。审查返回 `PASS`、`REVISE` 或 `UNKNOWN`。
+- **不阻塞与省上下文**：咨询、派发和续聊默认最多等待 50 秒。未完成时可在后台 shell 执行返回的 `wait_cmd`，用 `cancel_cmd` 停止任务，或调用 `trio_status` 单次等待最多 110 秒。`trio_status` 默认只返回简要摘要，失败或空回复会附带日志尾部；传 `full=True` 可查看完整回复和 diff，`response_path` 指向落盘的 Markdown 文件。
 - **隔离快照与验收**：派发默认基于当前工作区已跟踪改动和预算内的未忽略文件创建独立 worktree（快照预算默认 200 MB，跳过文件会提示）。若设 `worktree=False` 原地运行且已有其他任务也在同一仓库原地运行，会发出并发警告。验收命令直接在 worker 目录执行，优先使用原仓库的 `.venv` 或 `venv`；验收失败时返回 `acceptance_failed` 和警告，并保留 worker 的状态与补丁。
 - **安全重试**：省略 `trio_reply` 的消息时，符合条件的失败、超时或空回复任务会在新会话中重跑原始提示（worktree 任务要求已记录 diff 和当前 worktree 均无改动；原地任务仅在遇到 `host_limit` 且确认本轮未改动任何文件时可重试）。
 
@@ -96,7 +96,6 @@ auto_gc = true
 [ask.agy]
 effort = "medium"
 timeout_sec = 600
-clean_context = true
 
 [review.codex]
 effort = "high"
@@ -106,15 +105,15 @@ effort = "xhigh"
 timeout_sec = 1800
 ```
 
-在 `[ask.<harness>]`、`[review.<harness>]` 或 `[dispatch.<harness>]` 中配置 `effort`、`timeout_sec` 和可选的 `model`。只读模式还支持 `clean_context`。Claude 和 Codex 咨询默认使用高推理强度。若存在 `.trio/context.md`，`trio` 会把它加到每条提示开头。
+在 `[ask.<harness>]`、`[review.<harness>]` 或 `[dispatch.<harness>]` 中配置可选的 `effort`、`timeout_sec` 和 `model`。不设置 `effort` 时，各原生 CLI 使用自己的默认推理强度。Antigravity 的只读任务会自动使用隔离的临时目录。若存在 `.trio/context.md`，`trio` 会把它加到每条提示开头。
 
-在 `[dispatch]` 或 `[dispatch.<harness>]` 中可设置 `write_mode = "blocks"` 以使用只读文件块、`allow_unsandboxed_write = false` 以禁用 Windows 上无沙箱的写入，或用 `extra_read_dirs` 为直接派发给 Claude 的任务提供额外的文件工具读取目录。CLI 也支持这些选项。`[dispatch] snapshot_max_mb` 可调整快照预算，`[acceptance] cmd` 可设置默认验收命令。
+在 `[dispatch]` 或 `[dispatch.<harness>]` 中可设置 `allow_unsandboxed_write = false` 以禁用 Windows 上无沙箱的写入，或用 `extra_read_dirs` 为派发给 Claude 的任务提供额外的文件工具读取目录。`[dispatch] snapshot_max_mb` 可调整快照预算，`[acceptance] cmd` 可设置默认验收命令。
 
 ## 清理磁盘空间
 
 派发任务时，`trio` 会短暂地在后台清理已结束任务的临时目录，以及超过 24 小时前已应用且补丁未再发生变化的 worktree 和分支。用 `auto_gc = false` 可关闭。
 
-运行 `trio gc --repo PATH` 预览更大范围的清理，加 `--apply` 执行。加 `--external` 可纳入本仓库记录的过期外部会话。`trio cleanup` 可清理单个 worktree，`trio doctor --json` 显示磁盘用量。pytest 的基础临时目录应放在 worker worktree 之外。
+运行 `trio gc --repo PATH` 预览更大范围的清理，加 `--apply` 执行。清理范围仅限本仓库的 `.trio` 状态。`trio cleanup` 可清理单个 worktree，`trio doctor --json` 显示磁盘用量。pytest 的基础临时目录应放在 worker worktree 之外。
 
 ## CLI
 

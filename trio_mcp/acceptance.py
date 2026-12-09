@@ -19,6 +19,8 @@ from trio_mcp.adapters.process import build_clean_env
 from trio_mcp.store import AcceptanceResult
 
 
+ACCEPTANCE_FAILED = "acceptance_failed"
+
 def _split_command(cmd: str, *, windows: bool = os.name == "nt") -> list[str]:
     if not windows:
         return shlex.split(cmd)

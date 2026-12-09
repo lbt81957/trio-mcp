@@ -27,7 +27,7 @@ In practice, each vendor's harness fits its own models best—pulling a model ou
   > A workflow that works really well in daily practice: **Gemini (`agy`) as the main driver, Claude Code for planning & design taste, and Codex for heavy coding & independent review**—or drive everything right from Codex Desktop or Claude Code. Any of the three can control the other two.
 - **Concurrent cross-harness calls with full native capabilities**: Launch multiple isolated Git worktree workers in parallel without stripping each harness's built-in tools. For instance, when Codex Desktop or Antigravity asks Claude Code to draft a plan, Claude can still use its own `WebSearch` and `WebFetch` tools to look up live docs and inspect files.
 - **Continuous subagent conversations**: Follow up in the same native session via `trio_reply`, or omit `message` to retry eligible failed, timed-out, or empty runs in a fresh session.
-- **Automatic cache & worktree cleanup**: With `auto_gc = true` on by default, each dispatch clears temporary directories from finished runs and worktrees applied over 24 hours ago whose patch still matches. Run `trio gc` (and `--external`) anytime for broader cleanup.
+- **Automatic cache & worktree cleanup**: With `auto_gc = true` on by default, each dispatch clears temporary directories from finished runs and worktrees applied over 24 hours ago whose patch still matches. Run `trio gc` anytime for broader cleanup.
 - **AI-friendly install**: Just hand the install doc URL to your AI and let it set everything up.
 
 ## Quick start
@@ -79,9 +79,9 @@ trio_status("wrk_ab12cd34", wait_sec=30, full=True)
 trio_apply("wrk_ab12cd34", include_ignored=["results/**"])
 ```
 
-- **Routing & repo path**: The default harness is `codex`; pass `to="claude"` or `to="agy"` to choose a peer. Relative paths are resolved against `repo_path`, which defaults to the Git top level of the first MCP host workspace root inside a repository, falls back to the server's current directory, and is returned as an absolute path in `repo`.
-- **Independent review**: `review` accepts a single ID or path, a list of IDs and paths, or `[]` for the repository diff. It returns `PASS`, `REVISE`, or `UNKNOWN`, and advises human review after two consecutive `REVISE` verdicts for the same target.
-- **Lean, non-blocking waits**: Ask, dispatch, and reply wait up to 50 seconds by default. If the worker is still running, use the returned `wait_cmd` in a background shell, or poll `trio_status` for up to 110 seconds. Status returns a short summary (plus log tails for failed or empty runs); pass `full=True` for the saved response and diff details, or read the Markdown file at `response_path`.
+- **Routing & repo path**: The default harness is `codex`; pass `to="claude"` or `to="agy"` to choose a peer. Relative paths are resolved against `repo_path`—when omitted or `"."`, `trio` uses the single Git root from MCP workspace roots (asking for an explicit `repo_path` if multiple Git roots exist), else `TRIO_DEFAULT_REPO`, else the Git root of the server's working directory (refusing unrelated non-git directories). Explicit subdirectories inside a Git repo normalize to its top level, and responses return that path in `repo`.
+- **Independent review**: `review` accepts a single ID or path, a list of IDs and paths, or `[]` for the repository diff. It returns `PASS`, `REVISE`, or `UNKNOWN`.
+- **Lean, non-blocking waits**: Ask, dispatch, and reply wait up to 50 seconds by default. If the worker is still running, use the returned `wait_cmd` in a background shell, stop it with `cancel_cmd`, or poll `trio_status` for up to 110 seconds. Status returns a short summary (plus log tails for failed or empty runs); pass `full=True` for the saved response and diff details, or read the Markdown file at `response_path`.
 - **Isolated snapshots & acceptance**: Dispatch starts from tracked edits and non-ignored untracked files within a 200 MB budget, warning on skipped files or concurrent in-place dispatches (`worktree=False`). `accept_cmd` runs directly in the worker directory with the original repository's `.venv` or `venv` on `PATH` when available; a failed check adds `acceptance_failed` and a warning while preserving the worker's status and patch.
 - **Safe retries**: Calling `trio_reply` without a message replays the original prompt in a fresh session after eligible failures, timeouts, or empty responses (worktree retries require a verified clean diff and unchanged worktree; in-place dispatches are eligible after `host_limit` when trio verifies nothing changed).
 
@@ -96,7 +96,6 @@ auto_gc = true
 [ask.agy]
 effort = "medium"
 timeout_sec = 600
-clean_context = true
 
 [review.codex]
 effort = "high"
@@ -106,15 +105,15 @@ effort = "xhigh"
 timeout_sec = 1800
 ```
 
-Use `[ask.<harness>]`, `[review.<harness>]` and `[dispatch.<harness>]` for `effort`, `timeout_sec` and optional `model`. Read-only modes also accept `clean_context`. Claude and Codex asks default to high effort. `.trio/context.md` is prepended to each prompt when present.
+Use `[ask.<harness>]`, `[review.<harness>]` and `[dispatch.<harness>]` for `effort`, `timeout_sec` and optional `model`. Effort is optional: when omitted, each native CLI uses its own default. Antigravity read-only turns use an isolated scratch directory automatically. `.trio/context.md` is prepended to each prompt when present.
 
-Under `[dispatch]` or `[dispatch.<harness>]`, set `write_mode = "blocks"` to use read-only file blocks, `allow_unsandboxed_write = false` to disable unsandboxed Windows writes, or `extra_read_dirs` for direct Claude file-tool reads. The CLI also exposes these controls. Set `[dispatch] snapshot_max_mb` to change the snapshot budget, or `[acceptance] cmd` to set the default host check.
+Under `[dispatch]` or `[dispatch.<harness>]`, set `allow_unsandboxed_write = false` to disable unsandboxed Windows writes, or `extra_read_dirs` for direct Claude file-tool reads. Set `[dispatch] snapshot_max_mb` to change the snapshot budget, or `[acceptance] cmd` to set the default host check.
 
 ## Housekeeping
 
 Dispatch starts a short cleanup pass for temporary directories of finished runs and worktrees applied more than 24 hours ago whose patch still matches. Set `auto_gc = false` to disable it.
 
-Use `trio gc --repo PATH` to preview broader cleanup, and add `--apply` to run it. `--external` includes old harness sessions recorded for the repository. `trio cleanup` handles individual worktrees, and `trio doctor --json` reports disk usage. Keep pytest's base temp directory outside worker worktrees.
+Use `trio gc --repo PATH` to preview broader cleanup, and add `--apply` to run it. Cleanup is limited to this repository's `.trio` state. `trio cleanup` handles individual worktrees, and `trio doctor --json` reports disk usage. Keep pytest's base temp directory outside worker worktrees.
 
 ## CLI
 

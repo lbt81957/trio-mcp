@@ -1,4 +1,4 @@
-"""Git snapshots, patch delivery, and restricted writes."""
+"""Git snapshots, safe paths, and transactional patch delivery."""
 
 from __future__ import annotations
 
@@ -42,12 +42,15 @@ def git_environment(index_file: Path | None = None, object_dir: Path | None = No
 def git_run(
     cwd: Path, *args: str, check: bool = True, binary: bool = False,
     data: bytes | None = None, index_file: Path | None = None, object_dir: Path | None = None,
+    timeout_sec: float = 120,
 ) -> subprocess.CompletedProcess:
     try:
         result = subprocess.run(
             ["git", "--no-optional-locks", "-C", str(cwd), *args], input=data, env=git_environment(index_file, object_dir),
-            capture_output=True, check=False, creationflags=CREATE_NO_WINDOW,
+            capture_output=True, check=False, creationflags=CREATE_NO_WINDOW, timeout=timeout_sec,
         )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"Git {' '.join(args[:2])} timed out after {timeout_sec}s in {cwd}") from exc
     except FileNotFoundError as exc:
         raise RuntimeError("Git executable not found. Install Git and add it to PATH.") from exc
     if check and result.returncode:
@@ -61,6 +64,18 @@ def git_run(
 
 def git_root(cwd: Path) -> Path:
     return Path(git_run(cwd, "rev-parse", "--show-toplevel").stdout.strip()).resolve()
+
+
+def find_git_root(path: Path) -> Path | None:
+    try:
+        return git_root(path)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def canonical_repo(path: Path) -> Path:
+    path = Path(path).resolve()
+    return find_git_root(path) or path
 
 
 def remove_legacy_worktree_excludes(cwd: Path) -> None:
@@ -210,7 +225,7 @@ def changed_git_paths(cwd: Path, base: str, *refs: str, object_dir: Path | None 
     return sorted(set(paths if refs else paths + untracked_paths(cwd)))
 
 
-def worker_patch(cwd: Path, base: str, *, ignored_outputs: list[str] | None = None) -> tuple[bytes, list[str]]:
+def worker_patch(cwd: Path, base: str) -> tuple[bytes, list[str]]:
     with _temporary_index(cwd, copy_index=True) as index:
         # A preview must not add the worker's uncommitted files to the repository's object store.
         existing = git_run(cwd, "rev-parse", "--path-format=absolute", "--git-path", "objects").stdout.rstrip("\r\n")
@@ -218,7 +233,6 @@ def worker_patch(cwd: Path, base: str, *, ignored_outputs: list[str] | None = No
         (objects / "info").mkdir(parents=True)
         (objects / "info" / "alternates").write_bytes(os.fsencode(existing) + b"\n")
         git_run(cwd, "add", "-A", "--", ".", *CACHE_PATHSPECS, index_file=index, object_dir=objects)
-        _add_paths(cwd, [path for path in ignored_outputs or [] if not is_cache_artifact(path)], index, objects)
         tree = git_run(cwd, "write-tree", index_file=index, object_dir=objects).stdout.strip()
         return git_patch(cwd, base, tree, object_dir=objects), changed_git_paths(cwd, base, tree, object_dir=objects)
 
@@ -466,17 +480,11 @@ def forbidden_write_paths(cwd: Path, paths: list[str]) -> list[str]:
     return forbidden
 
 
-def validate_write_set(patterns: list[str] | None) -> list[str] | None:
-    if patterns is None:
-        return None
-    return list(dict.fromkeys(_repo_relative(pattern, glob=True) for pattern in patterns))
-
-
 def _segments(path: str) -> list[str]:
     return (path.casefold() if os.name == "nt" else path).split("/")
 
 
-def _path_match(left: list[str], right: list[str], match_segment, *, left_is_glob: bool = False) -> bool:
+def _path_match(left: list[str], right: list[str]) -> bool:
     """Match segment sequences, allowing ** to consume zero or more segments."""
     pending = [(0, 0)]
     seen = set()
@@ -489,48 +497,15 @@ def _path_match(left: list[str], right: list[str], match_segment, *, left_is_glo
             return True
         a = left[i] if i < len(left) else None
         b = right[j] if j < len(right) else None
-        recursive_left = left_is_glob and a == "**"
-        if recursive_left:
-            pending.append((i + 1, j))
         if b == "**":
             pending.append((i, j + 1))
         if a is None or b is None:
             continue
-        if recursive_left:
-            pending.append((i, j + 1))
-        elif b == "**":
+        if b == "**":
             pending.append((i + 1, j))
-        elif match_segment(a, b):
+        elif fnmatchcase(a, b):
             pending.append((i + 1, j + 1))
     return False
-
-
-def outside_write_set(cwd: Path, paths: list[str], patterns: list[str] | None) -> list[str]:
-    forbidden = set(forbidden_write_paths(cwd, paths))
-    return [
-        path for path in paths
-        if path in forbidden or (patterns is not None and not any(
-            _path_match(_segments(path), _segments(pattern), fnmatchcase) for pattern in patterns
-        ))
-    ]
-
-
-def write_sets_overlap(first: list[str], second: list[str]) -> bool:
-    def could_match(left: str, right: str) -> bool:
-        wildcard = r"[*?\[]"
-        if not re.search(wildcard, left):
-            return fnmatchcase(left, right)
-        if not re.search(wildcard, right):
-            return fnmatchcase(right, left)
-        # Be conservative for two wildcard segments. Incompatible fixed text rules out overlap.
-        start_left, start_right = (re.split(wildcard, part, maxsplit=1)[0] for part in (left, right))
-        end_left, end_right = (re.split(r"[*?\]]", part)[-1] for part in (left, right))
-        return (
-            (start_left.startswith(start_right) or start_right.startswith(start_left))
-            and (end_left.endswith(end_right) or end_right.endswith(end_left))
-        )
-
-    return any(_path_match(_segments(a), _segments(b), could_match, left_is_glob=True) for a in first for b in second)
 
 
 FileFingerprint = tuple[int, int, str]
@@ -565,10 +540,10 @@ def ignored_untracked_paths(cwd: Path) -> list[str]:
 def matching_ignored_paths(cwd: Path, patterns: list[str]) -> list[str]:
     if not patterns:
         return []
-    globs = [_segments(pattern) for pattern in patterns]
+    globs = [_segments(_repo_relative(pattern, glob=True)) for pattern in patterns]
     return sorted({
         path for path in ignored_untracked_paths(cwd)
-        if any(_path_match(_segments(path), glob, fnmatchcase) for glob in globs)
+        if any(_path_match(_segments(path), glob) for glob in globs)
     })
 
 
@@ -614,10 +589,8 @@ def ignored_file_metadata(cwd: Path) -> dict[str, tuple[int, ...]]:
     return files
 
 
-def file_fingerprints(cwd: Path, *, include_ignored: bool = False) -> dict[str, FileFingerprint]:
+def file_fingerprints(cwd: Path) -> dict[str, FileFingerprint]:
     files = git_paths(cwd, "ls-files", "--cached", "--others", "--exclude-standard", "--", *CACHE_PATHSPECS)
-    if include_ignored:
-        files.extend(ignored_untracked_paths(cwd))
     fingerprints = {}
     linked_directories = {}
     for rel in set(files):
@@ -693,91 +666,7 @@ def _text_diff(rel: str, before: str, after: str, existed: bool, exists: bool = 
     return diff
 
 
-def parse_file_blocks(response: str) -> dict[str, bytes]:
-    blocks = {}
-    name = None
-    contents: list[str] = []
-    for line in response.splitlines(keepends=True):
-        marker = line.rstrip("\r\n")
-        if marker.startswith("<<<FILE"):
-            if name is not None or not marker.startswith("<<<FILE ") or not marker.endswith(">>>"):
-                raise ValueError("Invalid or nested FILE block.")
-            name = _repo_relative(marker[len("<<<FILE "):-3])
-            continue
-        if marker == "<<<END>>>":
-            if name is None or name in blocks:
-                raise ValueError(f"Unexpected end marker or duplicate FILE block: {name}")
-            blocks[name] = "".join(contents).encode("utf-8")
-            name, contents = None, []
-        elif name is not None:
-            contents.append(line)
-    if name is not None:
-        raise ValueError(f"Unterminated FILE block: {name}")
-    return blocks
 
-
-def ignored_paths(cwd: Path, paths: list[str]) -> list[str]:
-    if not paths:
-        return []
-    result = git_run(
-        cwd, "check-ignore", "--stdin", "-z", check=False, data=os.fsencode("\0".join(paths) + "\0"),
-    )
-    if result.returncode not in {0, 1}:
-        raise RuntimeError(f"Could not check for ignored targets: {result.stderr}")
-    return result.stdout.split("\0")[:-1]
-
-
-def ignored_existing_paths(cwd: Path, paths: list[str]) -> list[str]:
-    unsafe = set(forbidden_write_paths(cwd, paths))
-    return ignored_paths(cwd, [
-        path for path in paths if path not in unsafe and not is_cache_artifact(path) and (cwd / path).is_file()
-    ])
-
-
-def apply_file_blocks(
-    cwd: Path, blocks: dict[str, bytes], before_run: dict[str, FileFingerprint] | None,
-) -> tuple[list[str], str]:
-    prior = {Path(rel): fingerprint for rel, fingerprint in (before_run or {}).items()}
-    originals: dict[Path, tuple[bytes | None, os.stat_result | None]] = {}
-    updates: dict[Path, tuple[str, bytes]] = {}
-    for rel, data in blocks.items():
-        target = _safe_target(cwd, rel)
-        if target in updates:
-            raise ValueError(f"Duplicate FILE block path: {rel}")
-        existing = target.exists()
-        if existing and not target.is_file():
-            raise ValueError(f"FILE block target is not a regular file: {rel}")
-        originals[target] = (target.read_bytes(), target.stat()) if existing else (None, None)
-        updates[target] = (rel, data)
-    for target in updates:
-        for parent in target.parents:
-            if parent in updates or (parent.is_relative_to(cwd) and parent.exists() and not parent.is_dir()):
-                raise ValueError(f"FILE block has a non-directory parent: {target.relative_to(cwd)}")
-
-    changed = []
-    diff = []
-    with _file_transaction() as (rollback, conflicts):
-        for target, (rel, data) in updates.items():
-            def verify(rel=rel):
-                if before_run is not None:
-                    _require_file_state(
-                        cwd, rel, prior.get(Path(rel)), f"FILE block conflict: {rel} changed after dispatch began.",
-                    )
-                else:
-                    _safe_target(cwd, rel)
-
-            verify()
-            before, info = originals[target]
-            if before == data:
-                continue
-            _make_parents(cwd, target, rollback, conflicts)
-            written = _replace_file(target, data, info.st_mode if info else None, verify=verify)
-            rollback.callback(_restore_file, cwd, rel, before, info, written, conflicts)
-            changed.append(rel)
-            diff.append(_text_diff(
-                rel, (before or b"").decode("utf-8", "replace"), data.decode("utf-8"), before is not None,
-            ))
-    return changed, "\n".join(diff)
 
 
 def _replace_file(

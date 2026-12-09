@@ -181,14 +181,22 @@ def run_cli_subprocess(
     start = time.monotonic()
     rc, stdout, stderr = -1, "", ""
     timed_out = False
+    stdout_log_path = stderr_log_path = None
+    if logs_dir is not None and run_id is not None:
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        stdout_log_path = logs_dir / f"{run_id}.stdout.log"
+        stderr_log_path = logs_dir / f"{run_id}.stderr.log"
     if cwd is None or not Path(cwd).is_dir():
         stderr = f"[trio-mcp] Working directory does not exist or is not a directory: {cwd}"
+        if stdout_log_path and stderr_log_path:
+            stdout_log_path.write_bytes(b"")
+            stderr_log_path.write_text(stderr, encoding="utf-8")
     else:
         # File-backed streams let us collect output even if a descendant keeps its handles open.
         with (
             tempfile.TemporaryFile() as stdin_file,
-            tempfile.TemporaryFile() as stdout_file,
-            tempfile.TemporaryFile() as stderr_file,
+            (stdout_log_path.open("w+b", buffering=0) if stdout_log_path else tempfile.TemporaryFile()) as stdout_file,
+            (stderr_log_path.open("w+b", buffering=0) if stderr_log_path else tempfile.TemporaryFile()) as stderr_file,
         ):
             if stdin_text is not None:
                 stdin_file.write(stdin_text.encode("utf-8"))
@@ -224,22 +232,15 @@ def run_cli_subprocess(
                     except subprocess.TimeoutExpired:
                         stderr += " and did not exit after termination"
 
+            if stderr:
+                stderr_file.seek(0, os.SEEK_END)
+                stderr_file.write(("\n" + stderr + "\n").encode("utf-8"))
+                stderr_file.flush()
             stdout_file.seek(0)
             stdout = stdout_file.read().decode("utf-8", errors="replace")
             stderr_file.seek(0)
-            child_stderr = stderr_file.read().decode("utf-8", errors="replace")
-            if child_stderr:
-                stderr = f"{child_stderr.rstrip()}\n{stderr}" if stderr else child_stderr
+            stderr = stderr_file.read().decode("utf-8", errors="replace")
     duration = time.monotonic() - start
-
-    stdout_log_path: Path | None = None
-    stderr_log_path: Path | None = None
-    if logs_dir is not None and run_id:
-        logs_dir.mkdir(parents=True, exist_ok=True)
-        stdout_log_path = logs_dir / f"{run_id}.stdout.log"
-        stderr_log_path = logs_dir / f"{run_id}.stderr.log"
-        stdout_log_path.write_text(stdout, encoding="utf-8")
-        stderr_log_path.write_text(stderr, encoding="utf-8")
 
     return ProcessResult(
         returncode=rc,

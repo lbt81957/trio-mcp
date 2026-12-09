@@ -6,4 +6,6 @@ from trio_mcp.cli import app
 
 
 if __name__ == "__main__":
-    app(["wait", *sys.argv[1:]], prog_name="trio")
+    args = sys.argv[1:]
+    cancel = args[:1] == ["--cancel"]
+    app(["cancel" if cancel else "wait", *(args[1:] if cancel else args)], prog_name="trio")

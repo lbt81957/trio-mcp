@@ -1,0 +1,132 @@
+"""Assemble read-only review inputs and parse final verdicts."""
+
+from __future__ import annotations
+
+import re
+import uuid
+from pathlib import Path
+
+from trio_mcp.config import load_settings, run_defaults
+from trio_mcp.delivery import _comparison_base, _diff_excerpt, capture_git_diff
+from trio_mcp.store import ConversationRecord, TrioStore, utc_now_iso
+from trio_mcp.workspace import review_files
+
+REVIEW_INSTRUCTION = "End your FINAL message with a first line of exactly PASS or REVISE."
+
+
+def _parse_review_verdict(text: str) -> str:
+    lines = text.splitlines()
+    first = next((line for line in lines if line.strip()), "")
+    match = re.match(r"^\s*\**(PASS|REVISE)\**\b", first)
+    if match:
+        return match.group(1)
+    for line in lines:
+        match = re.fullmatch(r"\s*Verdict:\s*\**(PASS|REVISE)\**\s*", line)
+        if match:
+            return match.group(1)
+    return "UNKNOWN"
+
+
+def prepare_review(
+    store: TrioStore,
+    *,
+    to: str = "codex",
+    target_conv_id: str | None = None,
+    review: list[str] | None = None,
+    focus: str | None = None,
+    effort: str | None = None,
+    model: str | None = None,
+    timeout_sec: int | None = None,
+    files: list[str] | None = None,
+    baseline_dir: str | Path | None = None,
+) -> tuple[ConversationRecord, str | None]:
+    """Build a fresh review conversation and its supplied diff or file inputs."""
+    harness_name = to.strip().lower()
+    cfg = run_defaults(load_settings(store.repo_root), "review", harness_name)
+    eff_effort = effort if effort is not None else cfg.effort
+    eff_model = model if model is not None else cfg.model
+    eff_timeout = timeout_sec if timeout_sec is not None else cfg.timeout_sec
+
+    review_root = store.repo_root
+    base_sha = None
+    target_conv = None
+    if target_conv_id:
+        target_conv = store.get_conversation(target_conv_id)
+        review_root = Path(target_conv.worktree_path or target_conv.cwd)
+        base_sha = _comparison_base(target_conv)
+
+    store.init_workspace()
+    if review:
+        targets, paths = [], []
+        for entry in dict.fromkeys(review):
+            try:
+                targets.append(store.get_conversation(entry))
+            except KeyError:
+                paths.append(entry)
+        if len(targets) == 1 and not paths:
+            target = targets[0]
+            review_root = Path(target.worktree_path or target.cwd)
+            base_sha = _comparison_base(target)
+            diff_stat, diff_excerpt = _review_target_diff(target)
+        else:
+            sections = [(conv.conv_id, *_review_target_diff(conv)) for conv in targets]
+            if paths:
+                sections.append(("Repository files", *review_files(review_root, paths, None)))
+            diff_stat = "\n\n".join(f"{label}\n{stat}" for label, stat, _ in sections if stat)
+            diff_excerpt = "\n\n".join(f"{label}\n{diff}" for label, _, diff in sections if diff)
+    elif files is not None:
+        if not files:
+            raise ValueError("files must contain at least one review path.")
+        baseline = (store.repo_root / baseline_dir).resolve() if baseline_dir is not None else None
+        if baseline is not None and not baseline.is_dir():
+            raise ValueError(f"Review baseline directory does not exist: {baseline}")
+        diff_stat, diff_excerpt = review_files(review_root, files, baseline)
+    else:
+        if baseline_dir is not None:
+            raise ValueError("baseline_dir requires files.")
+        diff_stat, diff_excerpt = (
+            _review_target_diff(target_conv) if target_conv else capture_git_diff(review_root)
+        )
+    diff_stat = _diff_excerpt(diff_stat)
+    diff_excerpt = _diff_excerpt(diff_excerpt, limit=64_000)
+    conv_id = f"rev_{uuid.uuid4().hex[:8]}"
+    now = utc_now_iso()
+    conv = ConversationRecord(
+        conv_id=conv_id,
+        harness=harness_name,
+        mode="review",
+        cwd=str((store.scratch_ctx_dir / conv_id).resolve() if harness_name == "agy" else review_root),
+        effort=eff_effort,
+        model=eff_model,
+        timeout_sec=eff_timeout,
+        base_sha=base_sha,
+        diff_stat=diff_stat,
+        diff_excerpt=diff_excerpt,
+        created_at=now,
+        updated_at=now,
+    )
+
+    if not diff_stat.strip() and not diff_excerpt.strip():
+        conv.verdict = "UNKNOWN"
+        conv.last_summary = conv.last_response = "No changes detected relative to the review base."
+        return conv, None
+
+    focus_block = f"\nExtra focus requested by user:\n{focus.strip()}\n" if focus and focus.strip() else ""
+    review_context = f"Review only the supplied changes and files:\n{diff_stat}\n\n{diff_excerpt}"
+    prompt = (
+        "You are an independent read-only code reviewer with zero prior conversation context.\n"
+        "Severity calibration:\n"
+        "- Return PASS unless there is a concrete bug, logic regression, security/data-loss risk, or broken test/contract.\n"
+        "- Do NOT reject for style nits, theoretical edge cases unlikely in practice, or unrequested refactors.\n"
+        "- Line 1 of your reply MUST be exactly PASS or REVISE, followed by concise bullet points with file/line evidence.\n"
+        f"{focus_block}\n"
+        f"{review_context}"
+    )
+
+    conv.original_prompt = prompt
+    return conv, prompt
+
+
+def _review_target_diff(conv: ConversationRecord) -> tuple[str, str]:
+    cwd = Path(conv.worktree_path or conv.cwd)
+    return capture_git_diff(cwd, _comparison_base(conv))
