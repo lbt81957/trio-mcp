@@ -15,48 +15,77 @@ English · [简体中文](README.zh-CN.md)
 
 </div>
 
-## What it is
+Trio connects Codex, Claude Code and Antigravity through their official local clients using your existing sign-ins. Start work from any of the three, keep working and collect answers when you need them. No extra API key is required.
 
-`trio-mcp` connects Codex (Desktop & CLI), Antigravity (IDE & CLI), and Claude Code so any one of them can act as your main controller (for example, driving everything right from Codex Desktop) and invoke the other two as subagents inside their own native harnesses. It runs directly on the official local accounts you already signed in to—no API keys, no third-party proxies.
+## How Trio divides work
 
-## Why
+With the [Trio skill](trio_mcp/skills/trio/SKILL.md) installed, describe the work in your own words.
 
-In practice, each vendor's harness fits its own models best—pulling a model out into a generic wrapper often degrades how well it works. Many multi-agent tools also leave questions around transparency and credential safety. `trio-mcp` stays small, local, and fully auditable without touching your credentials or routing traffic through middlemen, refined through everyday real-world use:
+> Use Trio to check the experiment design, run the tests and get an independent review of the main findings.
 
-- **All three harnesses (desktop or terminal as controller), minimal context overhead**: Connects `codex`, `claude`, and `agy` through 5 MCP tools and 19 parameters—combining Codex's rigor, Claude's taste, and Gemini's creativity in one setup. Tool calls return concise summaries and save full final responses to Markdown, keeping the host context lean.
-  > A workflow that works really well in daily practice: **Gemini (`agy`) as the main driver, Claude Code for planning & design taste, and Codex for heavy coding & independent review**—or drive everything right from Codex Desktop or Claude Code. Any of the three can control the other two.
-- **Concurrent cross-harness calls with full native capabilities**: Launch multiple isolated Git worktree workers in parallel without stripping each harness's built-in tools. For instance, when Codex Desktop or Antigravity asks Claude Code to draft a plan, Claude can still use its own `WebSearch` and `WebFetch` tools to look up live docs and inspect files.
-- **Continuous subagent conversations**: Follow up in the same native session via `trio_reply`, or omit `message` to retry eligible failed, timed-out, or empty runs in a fresh session.
-- **Automatic cache & worktree cleanup**: With `auto_gc = true` on by default, each dispatch clears temporary directories from finished runs and worktrees applied over 24 hours ago whose patch still matches. Run `trio gc` anytime for broader cleanup.
-- **AI-friendly install**: Just hand the install doc URL to your AI and let it set everything up.
+Before delegating for the first time, the main model runs `trio preferences` and chooses a peer using these built-in preferences. An explicit request takes precedence.
+
+| Name | Client and model | Preferred work |
+|---|---|---|
+| `claude` | Claude Code | First choice for quality-sensitive decisions, including architecture, experiment design and visual or quality assessment |
+| `codex` | Codex | Detailed, high-volume tasks such as implementation, test runs and literature reviews |
+| `gemini` | Gemini via Antigravity | Routine tasks, research, literature reviews and independent cross-checks alongside Codex |
+| `agy-claude` | Claude via Antigravity | The same kinds of quality-sensitive tasks as Claude Code, using Antigravity’s quota |
+
+The two Claude options keep separate sessions. Trio never switches between them automatically. Continue in the original session with `trio reply ID "Check empty input too"`.
+
+To override the built-in preferences, write a few lines in `~/.trio-mcp/preferences.md`. These guide the main model and stay out of worker prompts. Direct CLI and MCP calls without a peer use configured defaults. Trio makes no extra model call to classify the prompt.
+
+## Delegate work
+
+Run these commands from the target repository. Questions are read-only. Edits use an isolated Git worktree by default.
+
+```bash
+trio ask "Find CSV export edge cases" --file src/export.py
+trio dispatch codex "Fix CSV quoting" --snapshot working
+```
+
+Each launch returns an ID, for example `{"conv_id":"wrk_90abcdef","status":"running"}`. Keep the actual IDs and check several jobs together later.
+
+```bash
+trio result conv_12345678 wrk_90abcdef
+```
+
+Once the edits are ready, start an independent review with `trio review claude --target wrk_90abcdef`. Inspect the review and `trio diff wrk_90abcdef` before deciding whether to run `trio apply wrk_90abcdef`. CLI dispatch starts from HEAD unless you include local edits with `--snapshot working`.
+
+**Upgrading from an earlier version?** `ask`, `dispatch`, `review` and `reply` now run in the background and return compact JSON immediately. Existing `--bg` commands still work. Use `--sync` to wait for completion. `--json` controls output detail only. Scripts expecting a completed JSON response should use `--sync --json`.
 
 ## Quick start
 
-### Option 1: Let your AI install it
+### Ask your AI to install Trio
 
 Paste this into **Codex (Desktop / CLI)**, **Antigravity (IDE / CLI)**, or **Claude Code** (Windows / macOS / Linux):
 
 ```text
-Read https://github.com/lbt81957/trio-mcp/blob/main/docs/ai-install.md and follow its steps to install, verify, and register trio-mcp for me, then report the results.
+Read https://github.com/lbt81957/trio-mcp/blob/main/docs/ai-install.md and follow its steps to install and verify the Trio skill for me. Register MCP only if I request it. Report the results.
 ```
 
-### Option 2: Install manually
+### Install manually
 
 You need Python 3.11+, `git`, and at least two of `claude`, `codex`, `agy` installed and signed in.
 
 ```bash
 uv tool install git+https://github.com/lbt81957/trio-mcp.git
 trio doctor                            # git + CLI login status
-trio setup-mcp                         # dry run: prints what would be registered
-trio setup-mcp --target all --apply    # or --target claude | codex | antigravity
+trio setup-skill                       # preview skill locations
+trio setup-skill --target all --apply   # or select claude, codex or antigravity
 ```
 
-`--apply` registers the `trio` MCP server with each host:
+Make sure the host can find `trio` on PATH and start a fresh session after installation. For completion notices, run `trio wait ID --compact` in a host background shell that supports notifications. In Claude Code use the Bash tool with `run_in_background=true`.
+
+## Optional MCP registration
+
+Preview with `trio setup-mcp` and register with `trio setup-mcp --target all --apply`. The skill and MCP work independently.
 
 | Host | Registration |
 | :--- | :--- |
 | Claude Code | `claude mcp add -s user trio -- <trio_exe> mcp` |
-| Codex (Desktop / CLI) | `codex mcp add trio -- <trio_exe> mcp` (shared by Codex Desktop & CLI) |
+| Codex (Desktop / CLI) | `codex mcp add trio -- <trio_exe> mcp`. Setup sets `tool_timeout_sec = 360` if absent. |
 | Antigravity (IDE / CLI) | adds `mcpServers.trio` to `~/.gemini/config/mcp_config.json` |
 
 Reload the host after registering the server or updating `trio`. The [AI install guide](docs/ai-install.md) also covers installation into a venv.
@@ -65,37 +94,55 @@ Reload the host after registering the server or updating `trio`. The [AI install
 
 | Tool | Parameters | Use |
 | :--- | :--- | :--- |
-| `trio_ask` | `prompt`, `to`, `review`, `repo_path` | Ask a read-only question or review a worker diff or files. |
-| `trio_dispatch` | `prompt`, `to`, `worktree`, `accept_cmd`, `repo_path` | Delegate edits from the current checkout, with an optional host check. |
+| `trio_ask` | `prompt`, `to`, `task`, `targets`, `repo_path` | Ask a read-only question or review a worker diff or files. |
+| `trio_dispatch` | `prompt`, `to`, `worktree`, `accept_cmd`, `design_doc`, `repo_path` | Delegate edits or save a design document, with an optional host check. |
 | `trio_reply` | `conv_id`, `message`, `repo_path` | Continue in the original mode. Omit the message to retry an eligible run. |
-| `trio_status` | `conv_id`, `wait_sec`, `full`, `repo_path` | Check one conversation or list the latest ten and agent availability. |
+| `trio_status` | `conv_id`, `wait_sec`, `full`, `response_only`, `repo_path` | Check one or more IDs. Omit for roles and recent runs. |
 | `trio_apply` | `conv_id`, `include_ignored`, `repo_path` | Apply a worktree patch and optionally copy matching ignored outputs. |
 
+Only `prompt` is required for `trio_ask`. Use `to` to name a peer and `task="review"` to request an independent review. The examples below are separate calls. Substitute actual IDs from earlier submissions.
+
 ```python
-trio_ask("Check for regressions in export", review="wrk_ab12cd34")
-trio_dispatch("Add CSV export", accept_cmd=["python", "-m", "pytest"])
-trio_reply("wrk_ab12cd34", "Handle empty input too")
-trio_status("wrk_ab12cd34", wait_sec=30, full=True)
-trio_apply("wrk_ab12cd34", include_ignored=["results/**"])
+trio_ask(prompt="How should we handle quoting?")
+trio_ask(to="agy-claude", prompt="Check the export plan", targets=["src/export.py", "README.md"])
+trio_dispatch(to="codex", prompt="Add CSV export", accept_cmd=["python", "-m", "pytest"])
+trio_status(conv_id=["conv_12345678", "wrk_ab12cd34"])
+trio_ask(task="review", to="gemini", prompt="Check for regressions", targets="wrk_ab12cd34")
+trio_reply(conv_id="wrk_ab12cd34", message="Handle empty input too")
+trio_apply(conv_id="wrk_ab12cd34", include_ignored=["results/**"])
 ```
 
-- **Routing & repo path**: The default harness is `codex`; pass `to="claude"` or `to="agy"` to choose a peer. Relative paths are resolved against `repo_path`—when omitted or `"."`, `trio` uses the single Git root from MCP workspace roots (asking for an explicit `repo_path` if multiple Git roots exist), else `TRIO_DEFAULT_REPO`, else the Git root of the server's working directory (refusing unrelated non-git directories). Explicit subdirectories inside a Git repo normalize to its top level, and responses return that path in `repo`.
-- **Independent review**: `review` accepts a single ID or path, a list of IDs and paths, or `[]` for the repository diff. It returns `PASS`, `REVISE`, or `UNKNOWN`.
-- **Lean, non-blocking waits**: Ask, dispatch, and reply wait up to 50 seconds by default. If the worker is still running, use the returned `wait_cmd` in a background shell, stop it with `cancel_cmd`, or poll `trio_status` for up to 110 seconds. Status returns a short summary (plus log tails for failed or empty runs); pass `full=True` for the saved response and diff details, or read the Markdown file at `response_path`.
-- **Isolated snapshots & acceptance**: Dispatch starts from tracked edits and non-ignored untracked files within a 200 MB budget, warning on skipped files or concurrent in-place dispatches (`worktree=False`). `accept_cmd` runs directly in the worker directory with the original repository's `.venv` or `venv` on `PATH` when available; a failed check adds `acceptance_failed` and a warning while preserving the worker's status and patch.
-- **Safe retries**: Calling `trio_reply` without a message replays the original prompt in a fresh session after eligible failures, timeouts, or empty responses (worktree retries require a verified clean diff and unchanged worktree; in-place dispatches are eligible after `host_limit` when trio verifies nothing changed).
+- **Supply context.** Use `targets` for up to 64,000 characters from repository files. Antigravity runs read-only tasks in an isolated scratch directory, so supply the files it needs.
+- **Review changes.** Pass a worker ID, file path or list of both in `targets`. Omit it or use `[]` for the repository diff. The verdict is `PASS`, `REVISE` or `UNKNOWN`.
+- **Choose a repository.** With `repo_path="."`, Trio uses the host's single Git root, then `TRIO_DEFAULT_REPO`, then the Git root of the server's working directory. Pass a path explicitly for multiple roots. Compact results include `repo` for explicit paths and errors.
+- **Collect results.** Launches return immediately by default. Check `trio_status` later. For named jobs the list and detailed views include `peer`. Pass a list of IDs for ordered `results`. Only a single ID supports an explicit wait of up to 300 seconds. Running jobs expose `wait_cmd` and `cancel_cmd` only with `full=True`. Existing nonzero user and repository wait settings still apply after an upgrade.
+- **Read longer answers.** Single results over 4,000 characters (6,000 for design) include a 300-character preview and a Markdown path when available. Batch results in both CLI and MCP preview the first 300 characters of answers over 600 characters. Use `response_only=True` for unabridged answers or `full=True` for the diff and diagnostics.
+- **Isolated snapshots and acceptance.** MCP dispatch starts from tracked edits and non-ignored untracked files within a 200 MB budget, warning on skipped files or concurrent in-place dispatches (`worktree=False`). `accept_cmd` runs directly in the worker directory with the original repository's `.venv` or `venv` on `PATH` when available. A failed check adds `acceptance_failed` and a warning while preserving the worker's status and patch.
+- **Safe retries.** Calling `trio_reply` without a message replays the original prompt in a fresh session after eligible failures, timeouts, or empty responses. Worktree retries require a verified clean diff and unchanged worktree. In-place dispatches are eligible after `host_limit` when Trio verifies nothing changed.
 
 ## Configuration
 
-Set defaults in `~/.trio-mcp/roles.toml` or `<repo>/.trio/roles.toml`. Repository values override user values. Run `trio roles` to see the effective profiles.
+The CLI peer name and MCP `to` accept `claude`, `codex`, `gemini` or `agy-claude`. The older CLI `--to` flag selects a client directly (`claude`, `codex` or `agy`). Use one selector per command.
+
+Use `trio roles` to inspect the defaults. Existing CLI `--role` and MCP `task` values still work. The legacy `design` role defaults to Claude via Antigravity and no longer inserts architecture instructions. The `enabled` settings in `[roles.design]` and `[roles.second_opinion]` control `agy-claude` and `gemini` respectively. Both are on by default. Existing `enabled = false` settings still apply after an upgrade.
+
+Only `~/.trio-mcp/roles.toml` can set a role's `backend`, `enabled` or `allow_design_doc`. Repository settings in `<repo>/.trio/roles.toml` can override model, effort, timeout and wait values.
 
 ```toml
-sync_wait_sec = 50
+sync_wait_sec = 0
+dispatch_wait_sec = 0
 auto_gc = true
 
-[ask.agy]
-effort = "medium"
-timeout_sec = 600
+[roles.design]
+backend = "agy"
+model = "claude-opus-5-5-high"
+timeout_sec = 900
+allow_design_doc = false
+
+[roles.second_opinion]
+model = "gemini-4-neon-high"
+timeout_sec = 900
+enabled = true
 
 [review.codex]
 effort = "high"
@@ -105,7 +152,9 @@ effort = "xhigh"
 timeout_sec = 1800
 ```
 
-Use `[ask.<harness>]`, `[review.<harness>]` and `[dispatch.<harness>]` for `effort`, `timeout_sec` and optional `model`. Effort is optional: when omitted, each native CLI uses its own default. Antigravity read-only turns use an isolated scratch directory automatically. `.trio/context.md` is prepended to each prompt when present.
+Set `allow_design_doc = true` to use `trio_dispatch(prompt="Draft the plan", design_doc="docs/plan.md")`. The design backend runs read-only. Trio writes its final text into the worktree for inspection and application with `trio_apply`.
+
+Unset role options inherit from `[ask.<backend>]`, `[review.<backend>]` or `[dispatch.<backend>]`. For Antigravity models with an effort suffix such as `-high`, set `effort` directly on the role if you want a separate effort flag. Trio includes `.trio/context.md` in each prompt when present.
 
 Under `[dispatch]` or `[dispatch.<harness>]`, set `allow_unsandboxed_write = false` to disable unsandboxed Windows writes, or `extra_read_dirs` for direct Claude file-tool reads. Set `[dispatch] snapshot_max_mb` to change the snapshot budget, or `[acceptance] cmd` to set the default host check.
 
@@ -117,9 +166,9 @@ Use `trio gc --repo PATH` to preview broader cleanup, and add `--apply` to run i
 
 ## CLI
 
-Use `trio cancel ID` to stop a running worker; `TRIO_DEFAULT_REPO` sets the fallback repository for MCP hosts without workspace roots.
+Use `trio status` to recover recent IDs, `trio result ID --response-only` to read an unabridged answer and `trio cancel ID` to stop a running job. Trio stores full answers in SQLite and writes a Markdown copy.
 
-Use `trio review --file PATH --baseline-dir PATH` to compare files against a baseline, `trio wait ID` to wait for completion, and `trio diff ID` to inspect a worktree. Use `trio apply ID --include-ignored GLOB --overwrite-ignored` when differing ignored destination files should be replaced.
+Use `trio review --file PATH --baseline-dir PATH` to compare files against a baseline, `trio wait ID --compact` for the short MCP result, and `trio diff ID` to inspect a worktree. Plain `trio wait ID` prints human-readable output and `--json` shows the full record. Use `trio apply ID --include-ignored GLOB --overwrite-ignored` when differing ignored destination files should be replaced.
 
 ## Development
 

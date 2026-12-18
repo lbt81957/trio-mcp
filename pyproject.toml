@@ -32,6 +32,9 @@ py-modules = ["trio_wait"]
 where = ["."]
 include = ["trio_mcp*"]
 
+[tool.setuptools.package-data]
+trio_mcp = ["skills/trio/SKILL.md", "skills/trio/agents/openai.yaml"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]

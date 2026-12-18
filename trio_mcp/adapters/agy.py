@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
+import tempfile
 from pathlib import Path
 
 from trio_mcp.adapters.base import HOST_LIMIT, AdapterHealth, TurnResult, host_limit_error
@@ -88,13 +90,18 @@ class AgyAdapter:
         version = ver_res.stdout.strip().splitlines()[0] if ver_res.stdout.strip() else None
 
         models_res = run_cli_subprocess(argv=[bin_path, "models"], cwd=Path.cwd(), timeout_sec=25)
-        authenticated = models_res.returncode == 0 and "gemini" in models_res.stdout.lower()
-        model_count = len([line for line in models_res.stdout.splitlines() if "\t" in line])
-        auth_detail = (
-            f"authenticated ({model_count} models available)"
-            if authenticated
-            else (models_res.stderr or models_res.stdout).strip()[:200]
-        )
+        models = {
+            match.group(0) for match in re.finditer(
+                r"\b(?:claude|gemini|gpt)-[\w.-]+", models_res.stdout, re.IGNORECASE,
+            )
+        }
+        authenticated = models_res.returncode == 0 and not models_res.timed_out and bool(models)
+        if authenticated:
+            auth_detail = f"authenticated ({len(models)} models available)"
+        elif models_res.timed_out:
+            auth_detail = "agy models timed out"
+        else:
+            auth_detail = (models_res.stderr.strip() or models_res.stdout.strip() or "No models reported")[:200]
 
         return AdapterHealth(
             name=self.name,
@@ -158,8 +165,13 @@ class AgyAdapter:
             )
         effective_prompt = prompt
         if len(prompt) > 6000:
-            spill_path = logs_dir / f"{run_id}.prompt.txt"
-            spill_path.write_text(prompt, encoding="utf-8")
+            # A sandboxed CLI can only read the supplied context inside its own scratch directory.
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=launch_cwd if read_only else logs_dir,
+                prefix=f"{run_id}.", suffix=".prompt.txt", delete=False,
+            ) as spill:
+                spill.write(prompt)
+                spill_path = Path(spill.name)
             effective_prompt = f'Read and follow the full instructions in "{spill_path.resolve()}".'
 
         res = run_cli_subprocess(

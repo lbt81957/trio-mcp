@@ -1,0 +1,4 @@
+interface:
+  display_name: "Trio"
+  short_description: "Run independent work across local AI coding tools"
+  default_prompt: "Use $trio to get an independent review while I continue working."

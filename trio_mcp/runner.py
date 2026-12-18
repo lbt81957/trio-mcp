@@ -30,7 +30,7 @@ from trio_mcp.delivery import (
 from trio_mcp.housekeeping import start_auto_gc
 from trio_mcp.review import REVIEW_INSTRUCTION, parse_review_verdict
 from trio_mcp.store import IN_PROGRESS, ConversationRecord, TrioStore, reject_legacy_blocks, utc_now_iso
-from trio_mcp.workspace import remove_read_only
+from trio_mcp.workspace import remove_read_only, write_design_doc
 
 logger = logging.getLogger(__name__)
 EMPTY_RESPONSE_UNVERIFIED = "empty_response_unverified"
@@ -49,6 +49,10 @@ if os.name == "nt":
 
 
 def apply_turn_result(conv: ConversationRecord, turn: TurnResult) -> None:
+    if turn.denied_actions:
+        warning = f"{conv.harness} denied_actions: {', '.join(dict.fromkeys(turn.denied_actions))}"
+        if warning not in conv.warnings:
+            conv.warnings.append(warning)
     conv.remote_session_id = turn.session_id or conv.remote_session_id
     conv.status = "timeout" if turn.timed_out else "done" if turn.ok else "failed"
     conv.last_summary = (turn.response_text or turn.raw_error or "")[:300]
@@ -71,7 +75,7 @@ def get_adapter(name: str):
 
 
 def sandbox_for(conv: ConversationRecord) -> str:
-    return "workspace-write" if conv.mode == "dispatch" else "read-only"
+    return "workspace-write" if conv.mode == "dispatch" and conv.design_doc is None else "read-only"
 
 
 def _stream_tail(path: str | None) -> str:
@@ -148,6 +152,14 @@ def execute_turn(
     if conv.mode == "review":
         prompt = f"{prompt}\n\n{REVIEW_INSTRUCTION}"
     adapter = adapter_override or get_adapter(conv.harness)
+    adapter_cwd = cwd
+    if conv.design_doc is not None:
+        if conv.mode != "dispatch" or conv.role != "design" or conv.worktree_path != str(cwd):
+            raise ValueError("design_doc requires an isolated design worktree.")
+        sandbox = "read-only"
+        prompt += f"\n\nReturn only the complete document for {conv.design_doc}. The host will save it. Do not edit files."
+        if prepare_cwd := getattr(adapter, "prepare_cwd", None):
+            adapter_cwd = prepare_cwd(cwd=cwd, logs_dir=store.logs_dir, conv_id=conv.conv_id)
     use_worker_temp = worker or conv.mode == "dispatch"
     timeout = conv.timeout_sec
     if timeout is None:
@@ -168,7 +180,7 @@ def execute_turn(
             extra_env = {key: value for key, value in extra_env.items() if key in parameters}
         turn = adapter.run_turn(
             prompt=prompt,
-            cwd=cwd,
+            cwd=adapter_cwd,
             sandbox=sandbox,
             session_id=session_id,
             model=conv.model,
@@ -186,15 +198,21 @@ def execute_turn(
                 turn.raw_error = limit
         if conv.mode == "dispatch":
             try:
+                if conv.design_doc is not None and turn.ok and not turn.timed_out:
+                    if turn.response_text.strip():
+                        write_design_doc(cwd, conv.design_doc, turn.response_text)
+                    else:
+                        turn.ok = False
+                        turn.error_code = "empty_response"
+                        turn.raw_error = _empty_response_diagnostics(turn)
                 finish_dispatch(conv, turn, cwd, before, timeout, store.repo_root, retry_state=retry_state)
-            except (OSError, RuntimeError) as exc:
+            except (OSError, RuntimeError, ValueError) as exc:
                 turn.ok = False
                 turn.raw_error = "\n".join(filter(None, (turn.raw_error, f"Could not collect dispatch results: {exc}")))
     finally:
         if use_worker_temp and not worker:
             remove_worker_temp(store, conv.conv_id)
 
-    conv.harness = adapter.name
     if conv.mode == "review":
         apply_review_result(conv, turn)
     else:
@@ -282,6 +300,7 @@ def _launch_background_job(
     job_file = store.logs_dir / f"{log_stem}.job.json"
     job_payload = {
         "harness": conv.harness,
+        "role": conv.role,
         "prompt": prompt,
         "cwd": conv.cwd,
         "model": conv.model,
@@ -572,11 +591,13 @@ def _wait_for_pid_or_sleep(pid: int | None, seconds: float) -> bool:
 def wait_for_conversation(
     store: TrioStore, conv_id: str, wait_sec: float, *, interval: float = 1,
     on_tick: Callable[[ConversationRecord, float], None] | None = None,
+    response_only: bool = False,
 ) -> ConversationRecord:
     started = time.monotonic()
     deadline = started + max(wait_sec, 0)
     last_tick = started
-    conv = refresh_worker_status(store, store.get_conversation(conv_id))
+    read = store.get_response if response_only else store.get_conversation
+    conv = refresh_worker_status(store, read(conv_id))
     last_fp = _db_fingerprint(store.db_path)
     while True:
         now = time.monotonic()
@@ -593,7 +614,7 @@ def wait_for_conversation(
             last_fp = None
         fp = _db_fingerprint(store.db_path)
         if conv.pid is None or fp is None or fp != last_fp or not is_pid_alive(conv.pid):
-            conv = refresh_worker_status(store, store.get_conversation(conv_id))
+            conv = refresh_worker_status(store, read(conv_id))
             last_fp = fp
 
 

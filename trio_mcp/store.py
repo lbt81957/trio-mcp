@@ -15,6 +15,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, computed_field
 
+from trio_mcp.config import ROLE_MODES, Harness, Peer
 from trio_mcp.workspace import canonical_repo
 
 
@@ -38,13 +39,15 @@ class AcceptanceResult(BaseModel):
 _DISPATCH_FIELDS = {
     "snapshot", "snapshot_sha", "snapshot_overlay_hash", "snapshot_skipped_paths",
     "changed_paths", "pending_ignored_paths", "warnings", "acceptance",
-    "extra_read_dirs", "diff_status",
+    "extra_read_dirs", "diff_status", "design_doc",
 }
 
 
 class ConversationRecord(BaseModel):
     conv_id: str
-    harness: str
+    harness: Harness
+    peer: Peer | None = None
+    role: str | None = None
     mode: str  # ask | dispatch | review
     remote_session_id: str | None = None
     cwd: str
@@ -63,6 +66,7 @@ class ConversationRecord(BaseModel):
     retry_of: str | None = None
     allow_unsandboxed_write: bool = Field(default=False, exclude=True)
     snapshot: Literal["head", "working"] | None = None
+    design_doc: str | None = None
     snapshot_sha: str | None = None
     snapshot_overlay_hash: str | None = None
     snapshot_skipped_paths: list[str] = Field(default_factory=list)
@@ -265,7 +269,7 @@ class TrioStore:
             # A new process or a changed database needs a schema read, not a write
             # transaction, when another process has already initialized the store.
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(conversations)")}
-            required = (set(ConversationRecord.model_fields) - _DISPATCH_FIELDS - {"write_mode", "accept_cmd"}) | {"dispatch_details"}
+            required = (set(ConversationRecord.model_fields) - _DISPATCH_FIELDS - {"write_mode", "accept_cmd", "peer"}) | {"dispatch_details"}
             if required <= columns and conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete":
                 self._remember_initialized()
                 return
@@ -277,6 +281,7 @@ class TrioStore:
                 CREATE TABLE IF NOT EXISTS conversations (
                     conv_id TEXT PRIMARY KEY,
                     harness TEXT NOT NULL,
+                    role TEXT,
                     mode TEXT NOT NULL,
                     remote_session_id TEXT,
                     cwd TEXT NOT NULL,
@@ -303,6 +308,7 @@ class TrioStore:
             )
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(conversations)")}
             for name, kind in (
+                ("role", "TEXT"),
                 ("effort", "TEXT"), ("model", "TEXT"), ("timeout_sec", "INTEGER"), ("base_sha", "TEXT"),
                 ("run_id", "TEXT"), ("verdict", "TEXT"),
                 ("original_prompt", "TEXT"), ("retry_of", "TEXT"),
@@ -342,20 +348,31 @@ class TrioStore:
             self.init_workspace()
 
     def save_conversation(self, conv: ConversationRecord, *, start_reply: bool = False) -> None:
+        details = {}
+        if conv.mode == "dispatch" or conv.write_mode == "blocks":
+            details = conv.model_dump(include=_DISPATCH_FIELDS)
+            details["accept_cmd"] = conv.accept_cmd
+            if conv.write_mode == "blocks":
+                details["write_mode"] = "blocks"
+        elif conv.warnings:
+            details["warnings"] = conv.warnings
+        if conv.peer:
+            details["peer"] = conv.peer
         with self._write_connection() as conn:
             result = conn.execute(
                 """
                 INSERT INTO conversations (
-                    conv_id, harness, mode, remote_session_id, cwd,
+                    conv_id, harness, role, mode, remote_session_id, cwd,
                     worktree_path, branch_name, effort, model, timeout_sec, base_sha,
                     turn_count,
                     status, pid, run_id, last_summary, last_response, diff_stat,
                     diff_excerpt, error, verdict, created_at, updated_at,
                     original_prompt, retry_of, cleaned, allow_unsandboxed_write, dispatch_details, error_code,
                     applied_at, applied_patch_hash
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(conv_id) DO UPDATE SET
                     harness=excluded.harness,
+                    role=excluded.role,
                     mode=excluded.mode,
                     remote_session_id=excluded.remote_session_id,
                     cwd=excluded.cwd,
@@ -391,6 +408,7 @@ class TrioStore:
                 (
                     conv.conv_id,
                     conv.harness,
+                    conv.role,
                     conv.mode,
                     conv.remote_session_id,
                     conv.cwd,
@@ -416,9 +434,7 @@ class TrioStore:
                     conv.retry_of,
                     conv.cleaned,
                     conv.allow_unsandboxed_write,
-                    json.dumps({**conv.model_dump(include=_DISPATCH_FIELDS), "accept_cmd": conv.accept_cmd,
-                                **({"write_mode": "blocks"} if conv.write_mode == "blocks" else {})})
-                    if conv.mode == "dispatch" or conv.write_mode == "blocks" else None,
+                    json.dumps(details) if details else None,
                     conv.error_code,
                     conv.applied_at,
                     conv.applied_patch_hash,
@@ -439,6 +455,9 @@ class TrioStore:
         legacy = json.loads(row.get("data") or "{}")
         details = json.loads(row.get("dispatch_details") or "{}")
         data = legacy | row | details
+        # Retired role labels in old metadata do not identify a task route.
+        data["role"] = row.get("role") if row.get("role") in ROLE_MODES else None
+        data["peer"] = details.get("peer")
         if any(source.get("write_mode") == "blocks" for source in (legacy, row, details)):
             data["write_mode"] = "blocks"
         data["status"] = status
@@ -451,6 +470,21 @@ class TrioStore:
         if not row:
             raise KeyError(f"Unknown conversation ID: {conv_id}")
         return self._row_to_record(row)
+
+    def get_response(self, conv_id: str) -> ConversationRecord:
+        """Read the reply and worker state without loading prompts or diffs, even on older schemas."""
+        fields = (
+            "conv_id", "harness", "mode", "cwd", "status", "pid", "run_id", "last_response",
+            "verdict", "error_code", "error", "created_at", "updated_at", "dispatch_details",
+        )
+        with self._read_connection() as conn:
+            if conn is not None:
+                columns = {row["name"] for row in conn.execute("PRAGMA table_info(conversations)")}
+                selection = ", ".join(field for field in fields if field in columns)
+                row = conn.execute(f"SELECT {selection} FROM conversations WHERE conv_id = ?", (conv_id,)).fetchone()
+                if row:
+                    return self._row_to_record(row)
+        raise KeyError(f"Unknown conversation ID: {conv_id}")
 
     def list_conversations(self, limit: int = 20) -> list[ConversationRecord]:
         with self._read_connection() as conn:

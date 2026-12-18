@@ -5,10 +5,6 @@ from __future__ import annotations
 import inspect
 import json
 import os
-import re
-import shlex
-import sqlite3
-import sys
 from functools import wraps
 from pathlib import Path
 from typing import Annotated, Literal
@@ -17,12 +13,20 @@ from urllib.request import url2pathname
 
 from anyio import fail_after, from_thread
 from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.tools import Tool
 from mcp.types import Root
 from pydantic import Field
 
 from trio_mcp.adapters.agy import find_agy_binary
 from trio_mcp.adapters.process import resolve_cli_command
-from trio_mcp.config import MODES, SUPPORTED_HARNESSES, load_settings, run_defaults, sync_wait_seconds
+from trio_mcp.config import (
+    DEFAULT_PREFERENCES, MAX_STATUS_WAIT_SEC, Peer, dispatch_wait_seconds, load_settings, preference_path,
+    role_profiles, sync_wait_seconds,
+)
+from trio_mcp.formatting import (
+    MAX_RESULT_ITEMS, TOOL_ERRORS, add_changed_paths, compact_warnings, conversation_result,
+    exception_result, read_results, response_result,
+)
 from trio_mcp.relay import (
     ACCEPTANCE_FAILED,
     RelayOutcome,
@@ -30,29 +34,16 @@ from trio_mcp.relay import (
     ask_peer,
     dispatch_peer,
     reply_peer,
-    retry_eligible,
     retry_peer,
     review_diff,
 )
-from trio_mcp.runner import read_log_tail, refresh_worker_status, wait_for_conversation
+from trio_mcp.runner import refresh_worker_status, wait_for_conversation
 from trio_mcp.store import IN_PROGRESS, ConversationRecord, TrioStore
 from trio_mcp.workspace import canonical_repo, find_git_root as _find_git_root
 
-mcp = MCPServer("trio-mcp")
-Harness = Literal["codex", "claude", "agy"]
-RepoPath = Annotated[str, Field(description="Repository path; defaults to host workspace.")]
+_tools: list[Tool] = []
+RepoPath = Annotated[str, Field(description="Default: host workspace.")]
 ROOTS_TIMEOUT_SEC = 2
-MAX_STATUS_WAIT_SEC = 110
-MAX_RESULT_ITEMS = 30
-
-_ERROR_CODES = {
-    KeyError: "not_found",
-    ValueError: "invalid_argument",
-    PermissionError: "permission_denied",
-    RuntimeError: "operation_failed",
-    OSError: "operation_failed",
-    sqlite3.Error: "operation_failed",
-}
 
 
 def _json(data: dict) -> str:
@@ -136,15 +127,26 @@ def _repo_tool(tool):
             if "ctx" in signature.parameters:
                 kwargs["ctx"] = ctx
             data = tool(**kwargs)
-        except tuple(_ERROR_CODES) as exc:
-            code = next(code for kind, code in _ERROR_CODES.items() if isinstance(exc, kind))
-            error = str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc)
-            data = {"status": "failed", "error_code": code, "error": error}
-            if conv_id := kwargs.get("conv_id"):
-                data["conv_id"] = conv_id
-        return _json({"repo": str(repo), **data})
+        except TOOL_ERRORS as exc:
+            data = exception_result(exc, kwargs.get("conv_id"))
+        if kwargs.get("response_only") and "last_response" in data:
+            return _json(data)
+        if repo_path != "." or kwargs.get("full") or data.get("status") in {"failed", "timeout"} or data.get("error_code"):
+            data["repo"] = str(repo)
+        return _json(data)
 
-    return mcp.tool(structured_output=False)(wrapped)
+    # The SDK normally drops unknown keys before the function sees them. Enforce
+    # the same closed schema for direct tool calls and the transport.
+    registered = Tool.from_function(wrapped, structured_output=False)
+    model = registered.fn_metadata.arg_model
+    model.model_config.update(extra="forbid", strict=True)
+    model.model_rebuild(force=True)
+    schema = model.model_json_schema(by_alias=True)
+    for field in (schema, *schema["properties"].values()):
+        field.pop("title", None)
+    registered.parameters = schema
+    _tools.append(registered)
+    return wrapped
 
 
 def _get_store(repo_path: str, *, read_only: bool = False) -> TrioStore:
@@ -152,107 +154,6 @@ def _get_store(repo_path: str, *, read_only: bool = False) -> TrioStore:
     if not root.is_dir():
         raise ValueError(f"Repository directory does not exist: {root}")
     return TrioStore(root, read_only=read_only)
-
-
-def _command_str(args: list[str]) -> str:
-    if os.name != "nt":
-        return shlex.join(args)
-    # Commands on Windows are PowerShell syntax. Single quotes preserve literal paths.
-    quoted = [
-        arg if re.fullmatch(r"[A-Za-z0-9_./:-]+", arg) else "'" + arg.replace("'", "''") + "'"
-        for arg in args
-    ]
-    return ("& " if quoted[0] != args[0] else "") + " ".join(quoted)
-
-
-def _conversation_command(store: TrioStore, conv_id: str, *, cancel: bool = False) -> str:
-    launcher = Path(__file__).resolve().parents[1] / "trio_wait.py"
-    args = [Path(sys.executable).as_posix(), launcher.as_posix()]
-    return _command_str([*args, *(["--cancel"] if cancel else []), conv_id, "--repo", store.repo_root.as_posix()])
-
-
-def _wait_command(store: TrioStore, conv_id: str) -> str:
-    return _conversation_command(store, conv_id)
-
-
-def _cancel_command(store: TrioStore, conv_id: str) -> str:
-    return _conversation_command(store, conv_id, cancel=True)
-
-
-def _add_changed_paths(data: dict, paths: list[str], total: int) -> None:
-    if paths:
-        data["changed_paths"] = paths[:MAX_RESULT_ITEMS]
-    if total > MAX_RESULT_ITEMS:
-        data["changed_paths_total"] = total
-
-
-def _warnings(warnings: list[str]) -> list[str]:
-    bounded = [warning[:600] for warning in warnings[:MAX_RESULT_ITEMS]]
-    if len(warnings) > MAX_RESULT_ITEMS:
-        bounded.append(f"{len(warnings) - MAX_RESULT_ITEMS} more warnings. See trio status --json.")
-    return bounded
-
-
-def _conversation_result(store: TrioStore, conv: ConversationRecord, *, full: bool = False, row: bool = False) -> dict:
-    running = conv.status in IN_PROGRESS
-    summary = conv.last_summary if running or conv.error_code == ACCEPTANCE_FAILED else (
-        conv.last_response.strip() or conv.last_summary
-    )
-    if conv.error_code == ACCEPTANCE_FAILED and not summary.startswith("ACCEPTANCE FAILED"):
-        summary = f"ACCEPTANCE FAILED. {summary}"
-    data = {"conv_id": conv.conv_id, "status": "running" if running and not full else conv.status}
-    if row:
-        data.update(harness=conv.harness, mode=conv.mode, summary=summary[:200])
-        data.update({key: value for key in ("error_code", "verdict") if (value := getattr(conv, key))})
-        return data
-    if running:
-        summary = (
-            f"Still running ({conv.harness}). Run wait_cmd in a background shell or call "
-            "trio_status(wait_sec=45) before ending your turn."
-        )
-        if conv.status == "queued" and conv.snapshot and not conv.worktree_path:
-            summary = f"Preparing worktree and {conv.snapshot} snapshot. {summary}"
-    summary_limit = 600 if full else 1500
-    if not full and (len(summary) > summary_limit or (not running and len(conv.diff_stat) > 2400)):
-        data["truncated"] = True
-        if len(conv.last_response) > summary_limit:
-            data["response_chars"] = len(conv.last_response)
-    fields = {
-        "error_code": conv.error_code, "error": conv.error, "verdict": conv.verdict,
-        "summary": summary[:summary_limit],
-        "diff_stat": conv.diff_stat if full else conv.diff_stat[:2400] if not running else "",
-        "warnings": _warnings(conv.warnings),
-    }
-    if full:
-        fields.update({key: getattr(conv, key) for key in (
-            "harness", "mode", "cwd", "worktree_path", "branch_name", "turn_count",
-            "last_response", "diff_excerpt", "updated_at",
-        )})
-        if conv.acceptance is not None:
-            fields["acceptance"] = conv.acceptance.model_dump()
-    data.update({key: value for key, value in fields.items() if value})
-    if full or not running:
-        _add_changed_paths(data, conv.changed_paths, len(conv.changed_paths))
-    data["response_path"] = str(store.response_path(conv.conv_id))
-    if running:
-        data.update(wait_cmd=_wait_command(store, conv.conv_id), cancel_cmd=_cancel_command(store, conv.conv_id))
-        data["command_shell"] = "powershell" if os.name == "nt" else "sh"
-    else:
-        if (
-            conv.mode == "dispatch" and conv.worktree_path and not conv.applied_at
-            and conv.status == "done" and conv.error_code is None and conv.diff_status == "changed"
-        ):
-            data["next"] = "trio_apply"
-        if conv.resumable:
-            data["resumable"] = True
-        if retry_eligible(store, conv):
-            data["retryable"] = True
-    clean_success = conv.status == "done" and conv.last_response.strip() and conv.error_code is None
-    if (full and not clean_success) or (not running and (conv.status in {"failed", "timeout"} or not conv.last_response.strip())):
-        tail = read_log_tail(store, conv, 20)
-        if tail:
-            data["log_tail"] = "\n".join(tail.splitlines()[-20:])[-4000:]
-    return data
 
 
 def _progress_tick(ctx: Context | None, wait_sec: float):
@@ -276,44 +177,46 @@ def _await_result(store: TrioStore, out: RelayOutcome, wait_sec: int, ctx: Conte
     conv = out.conversation
     if conv.status in IN_PROGRESS and wait_sec > 0:
         conv = wait_for_conversation(store, conv.conv_id, wait_sec, interval=0.2, on_tick=_progress_tick(ctx, wait_sec))
-    return _conversation_result(store, conv)
+    return conversation_result(store, conv)
 
 
 @_repo_tool
 def trio_ask(
-    prompt: Annotated[str, Field(description="Question or review focus.")],
-    to: Harness = "codex",
-    review: Annotated[str | list[str] | None, Field(description="Worker IDs, file paths, or [] for repo diff.")] = None,
+    prompt: str,
+    task: Literal["design", "technical", "review", "second_opinion"] = "technical",
+    targets: str | list[str] | None = None,
     repo_path: RepoPath = ".",
     *,
+    to: Peer | None = None,
     ctx: Context | None = None,
 ) -> dict:
-    """Ask a peer read-only; review for PASS/REVISE. If status is running, run wait_cmd in a background shell or poll trio_status."""
+    """Ask a peer read-only. Pass files for context. task=review accepts worker IDs or defaults to the repo diff."""
     store = _get_store(repo_path)
     wait_sec = sync_wait_seconds(load_settings(store.repo_root))
-    if review is None:
-        out = ask_peer(store, prompt=prompt, to=to, background=True)
+    if task == "review":
+        entries = [targets] if isinstance(targets, str) else targets
+        out = review_diff(store, peer=to, review=entries, focus=prompt, background=True)
     else:
-        entries = [review] if isinstance(review, str) else review
-        out = review_diff(store, to=to, review=entries, focus=prompt, background=True)
+        out = ask_peer(store, peer=to, role=task, prompt=prompt, targets=targets, background=True)
     return _await_result(store, out, wait_sec, ctx)
 
 
 @_repo_tool
 def trio_dispatch(
-    prompt: Annotated[str, Field(description="Coding task.")],
-    to: Harness = "codex",
-    worktree: Annotated[bool, Field(description="Isolate edits in a worktree.")] = True,
-    accept_cmd: Annotated[str | list[str] | None, Field(description="Host check after edits.")] = None,
+    prompt: str,
+    worktree: bool = True,
+    accept_cmd: str | list[str] | None = None,
+    design_doc: str | None = None,
     repo_path: RepoPath = ".",
     *,
+    to: Peer | None = None,
     ctx: Context | None = None,
 ) -> dict:
-    """Delegate edits from the current checkout. If status is running, run wait_cmd in a background shell or poll trio_status."""
+    """Start edits in background with an optional check. design_doc saves a design to a worktree file (opt-in)."""
     store = _get_store(repo_path)
-    wait_sec = sync_wait_seconds(load_settings(store.repo_root))
+    wait_sec = dispatch_wait_seconds(load_settings(store.repo_root))
     out = dispatch_peer(
-        store, prompt=prompt, to=to, use_worktree=worktree, accept_cmd=accept_cmd,
+        store, peer=to, prompt=prompt, use_worktree=worktree, accept_cmd=accept_cmd, design_doc=design_doc,
         snapshot="working" if worktree else "head", background=True,
     )
     return _await_result(store, out, wait_sec, ctx)
@@ -322,14 +225,16 @@ def trio_dispatch(
 @_repo_tool
 def trio_reply(
     conv_id: str,
-    message: Annotated[str | None, Field(description="Follow-up prompt.")] = None,
+    message: str | None = None,
     repo_path: RepoPath = ".",
     *,
     ctx: Context | None = None,
 ) -> dict:
-    """Continue; omit message to retry in a fresh session. If status is running, run wait_cmd in a background shell or poll trio_status."""
+    """Continue in background. Omit message to retry in a fresh session."""
     store = _get_store(repo_path)
-    wait_sec = sync_wait_seconds(load_settings(store.repo_root))
+    settings = load_settings(store.repo_root)
+    mode = store.get_conversation(conv_id).mode
+    wait_sec = dispatch_wait_seconds(settings) if mode == "dispatch" else sync_wait_seconds(settings)
     if message is None:
         try:
             out = retry_peer(store, conv_id=conv_id, background=True)
@@ -342,32 +247,47 @@ def trio_reply(
 
 @_repo_tool
 def trio_status(
-    conv_id: str | None = None,
-    wait_sec: Annotated[int, Field(description="Wait up to 110 seconds.")] = 0,
-    full: Annotated[bool, Field(description="Include the full response and stored diff.")] = False,
+    conv_id: str | list[str] | None = None,
+    wait_sec: int = 0,
+    full: bool = False,
+    response_only: bool = False,
     repo_path: RepoPath = ".",
     *,
     ctx: Context | None = None,
 ) -> dict:
-    """Check a conversation by ID. Omit the ID for recent conversations and available agents."""
+    """Check one ID or a list now. Omit for roles and recent runs. full adds diagnostics, response_only reads answers. Positive wait_sec blocks one ID."""
+    if full and response_only:
+        raise ValueError("full and response_only are mutually exclusive.")
+    if response_only and conv_id is None:
+        raise ValueError("response_only requires conv_id.")
     store = _get_store(repo_path, read_only=True)
+    if isinstance(conv_id, list):
+        if wait_sec > 0:
+            raise ValueError("Batch status is immediate. Omit wait_sec or specify a single ID.")
+        return {"results": read_results(store, conv_id, full=full, response_only=response_only)}
+    if conv_id is not None and not conv_id.strip():
+        raise ValueError("Supply a non-empty conversation ID.")
     if conv_id:
-        wait_sec = min(wait_sec, MAX_STATUS_WAIT_SEC)
-        conv = wait_for_conversation(store, conv_id, wait_sec, on_tick=_progress_tick(ctx, wait_sec))
-        return _conversation_result(store, conv, full=full)
+        wait_sec = min(max(wait_sec, 0), MAX_STATUS_WAIT_SEC)
+        if not wait_sec:
+            return read_results(store, [conv_id], full=full, response_only=response_only)[0]
+        conv = wait_for_conversation(
+            store, conv_id, wait_sec, on_tick=_progress_tick(ctx, wait_sec), response_only=response_only,
+        )
+        return response_result(conv) if response_only else conversation_result(store, conv, full=full)
 
-    settings = load_settings(store.repo_root)
-    agents = []
-    for harness in SUPPORTED_HARNESSES:
-        installed = find_agy_binary() if harness == "agy" else resolve_cli_command(harness, [])[1]
-        efforts = " ".join(f"{mode}={run_defaults(settings, mode, harness).effort or 'default'}" for mode in MODES)
-        isolation = " (ask runs in isolated scratch dir)" if harness == "agy" else ""
-        agents.append(f"{harness}: {'available' if installed else 'missing'}{isolation}, {efforts}")
+    roles = role_profiles(load_settings(store.repo_root))
+    installed = {
+        backend: bool(find_agy_binary() if backend == "agy" else resolve_cli_command(backend, [])[1])
+        for backend in {profile["backend"] for profile in roles.values()}
+    }
+    for profile in roles.values():
+        profile["available"] = installed[profile["backend"]]
     rows = [
-        _conversation_result(store, refresh_worker_status(store, conv), row=True)
+        conversation_result(store, refresh_worker_status(store, conv), row=True)
         for conv in store.list_conversations(limit=10)
     ]
-    return {"conversations": rows, "agents": agents}
+    return {"conversations": rows, "roles": roles}
 
 
 @_repo_tool
@@ -400,7 +320,7 @@ def trio_apply(
         if conv.error_code == ACCEPTANCE_FAILED and data.get("error"):
             data["summary"] = f"ACCEPTANCE FAILED. {data['summary']}"
     touched = result["files_touched"]
-    _add_changed_paths(data, touched + ignored.get("copied", []), len(touched) + ignored.get("copied_total", 0))
+    add_changed_paths(data, touched + ignored.get("copied", []), len(touched) + ignored.get("copied_total", 0))
     warnings = result.get("warnings", []) + [
         f"{item['path']}: {item['reason']}" for item in ignored.get("refused", [])
     ]
@@ -409,8 +329,16 @@ def trio_apply(
         if result.get("hint"):
             warnings.append(result["hint"])
     if warnings:
-        data["warnings"] = _warnings(warnings)
+        data["warnings"] = compact_warnings(warnings)
     return data
+
+
+# Keep personal notes out of the MCP handshake, which can also reach child clients.
+mcp = MCPServer("trio-mcp", tools=_tools, instructions=(
+    "Use the peer the user names. Otherwise choose 'to' using this guidance.\n"
+    + ("Read local preferences with 'trio preferences' once before delegating."
+       if preference_path().is_file() else DEFAULT_PREFERENCES)
+))
 
 
 def run_mcp_server() -> None:

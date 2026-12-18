@@ -11,7 +11,9 @@ from pydantic import BaseModel
 
 from trio_mcp.acceptance import ACCEPTANCE_FAILED as ACCEPTANCE_FAILED, acceptance_args
 from trio_mcp.adapters import TurnResult
-from trio_mcp.config import allow_write_default, load_settings, run_defaults, setting_section
+from trio_mcp.config import (
+    Peer, allow_write_default, load_settings, resolve_route, run_defaults, setting_section, validate_peer_model,
+)
 from trio_mcp.delivery import (
     apply_worktree as apply_worktree, cleanup_worktree as cleanup_worktree,
     check_in_place_retry, check_write_dispatch, has_clean_diff, prepare_dispatch_worktree,
@@ -22,7 +24,7 @@ from trio_mcp.runner import (
     job_stem, sandbox_for, is_pid_alive, refresh_worker_status, run_conversation,
 )
 from trio_mcp.store import IN_PROGRESS, ConversationRecord, TrioStore, reject_legacy_blocks, utc_now_iso
-from trio_mcp.workspace import git_root
+from trio_mcp.workspace import forbidden_write_paths, git_root, review_files
 
 
 class RelayOutcome(BaseModel):
@@ -58,7 +60,10 @@ def ask_peer(
     store: TrioStore,
     *,
     prompt: str,
-    to: str = "codex",
+    peer: Peer | None = None,
+    role: str | None = None,
+    targets: str | list[str] | None = None,
+    to: str | None = None,
     effort: str | None = None,
     model: str | None = None,
     timeout_sec: int | None = None,
@@ -66,11 +71,14 @@ def ask_peer(
     adapter_override: Any | None = None,
 ) -> RelayOutcome:
     """Consult another AI harness read-only."""
-    harness_name = to.strip().lower()
-    cfg = run_defaults(load_settings(store.repo_root), "ask", harness_name)
-    eff_effort = effort if effort is not None else cfg.effort
-    eff_model = model if model is not None else cfg.model
-    eff_timeout = timeout_sec if timeout_sec is not None else cfg.timeout_sec
+    if role is not None and to is not None:
+        raise ValueError("Choose a role or a physical harness.")
+    cfg = resolve_route(load_settings(store.repo_root), role or "technical", "ask", peer=peer, to=to)
+    validate_peer_model(peer, model)
+    paths = [targets] if isinstance(targets, str) else targets
+    if paths:
+        _, context = review_files(store.repo_root, list(dict.fromkeys(paths)), None, limit=64_000)
+        prompt += f"\n\nRepository files supplied by the host:\n{context}"
 
     conv_id = f"conv_{uuid.uuid4().hex[:8]}"
     run_id = f"ask_{conv_id}"
@@ -80,12 +88,14 @@ def ask_peer(
     now = utc_now_iso()
     conv = ConversationRecord(
         conv_id=conv_id,
-        harness=harness_name,
+        peer=peer,
+        role=cfg.role,
+        harness=cfg.harness,
         mode="ask",
         cwd=str(store.repo_root),
-        effort=eff_effort,
-        model=eff_model,
-        timeout_sec=eff_timeout,
+        effort=effort if effort is not None else cfg.effort,
+        model=model if model is not None else cfg.model,
+        timeout_sec=timeout_sec if timeout_sec is not None else cfg.timeout_sec,
         run_id=run_id,
         original_prompt=prompt,
         created_at=now,
@@ -101,7 +111,9 @@ def dispatch_peer(
     store: TrioStore,
     *,
     prompt: str,
-    to: str = "codex",
+    peer: Peer | None = None,
+    to: str | None = None,
+    design_doc: str | None = None,
     use_worktree: bool = True,
     effort: str | None = None,
     model: str | None = None,
@@ -114,11 +126,22 @@ def dispatch_peer(
     adapter_override: Any | None = None,
 ) -> RelayOutcome:
     """Dispatch a coding task into an isolated git worktree (sync or detached background job)."""
-    harness_name = to.strip().lower()
     if snapshot not in {"head", "working"} or (snapshot == "working" and not use_worktree):
         raise ValueError("snapshot must be 'head' or 'working', and 'working' requires a worktree.")
     settings = load_settings(store.repo_root)
-    cfg = run_defaults(settings, "dispatch", harness_name)
+    if design_doc is not None:
+        if not use_worktree:
+            raise ValueError("design_doc requires worktree=True.")
+        if to is not None or extra_read_dirs:
+            raise ValueError("design_doc uses the configured design role without extra directories.")
+        if forbidden_write_paths(store.repo_root, [design_doc]) or (store.repo_root / design_doc).is_dir():
+            raise ValueError(f"Unsafe design_doc path. Expected a repository-relative file: {design_doc!r}")
+        allow_unsandboxed_write = False
+        extra_read_dirs = []
+    role = "design" if design_doc is not None else "implementation"
+    cfg = resolve_route(settings, role, "dispatch", peer=peer, to=to)
+    validate_peer_model(peer, model)
+    harness_name = cfg.harness
     dispatch = setting_section(settings, "dispatch")
     options = dispatch | setting_section(dispatch, harness_name)
     if extra_read_dirs is None:
@@ -127,14 +150,11 @@ def dispatch_peer(
         raise ValueError("extra_read_dirs must be a list of directory paths.")
     if allow_unsandboxed_write is None:
         allow_unsandboxed_write = allow_write_default(settings, harness_name)
-    warnings = check_write_dispatch(harness_name, allow_unsandboxed_write)
+    warnings = [] if design_doc is not None else check_write_dispatch(harness_name, allow_unsandboxed_write)
     if accept_cmd is None:
         accept_cmd = setting_section(settings, "acceptance").get("cmd")
     if accept_cmd is not None and not acceptance_args(accept_cmd):
         accept_cmd = None
-    eff_effort = effort if effort is not None else cfg.effort
-    eff_model = model if model is not None else cfg.model
-    eff_timeout = timeout_sec if timeout_sec is not None else cfg.timeout_sec
 
     conv_id = f"wrk_{uuid.uuid4().hex[:8]}"
     run_id = f"dispatch_{conv_id}"
@@ -149,16 +169,19 @@ def dispatch_peer(
     now = utc_now_iso()
     conv = ConversationRecord(
         conv_id=conv_id,
+        peer=peer,
         harness=harness_name,
+        role=cfg.role,
+        design_doc=design_doc,
         mode="dispatch",
         cwd=str(store.repo_root),
         snapshot=snapshot if use_worktree else None,
         extra_read_dirs=read_dirs,
         warnings=warnings,
         accept_cmd=accept_cmd,
-        effort=eff_effort,
-        model=eff_model,
-        timeout_sec=eff_timeout,
+        effort=effort if effort is not None else cfg.effort,
+        model=model if model is not None else cfg.model,
+        timeout_sec=timeout_sec if timeout_sec is not None else cfg.timeout_sec,
         run_id=run_id,
         original_prompt=prompt,
         allow_unsandboxed_write=bool(allow_unsandboxed_write),
@@ -199,6 +222,7 @@ def _retry_inputs(
     store: TrioStore, original: ConversationRecord, *, refresh_active: bool = True,
 ) -> tuple[str, list[str]]:
     reject_legacy_blocks(original)
+    warnings = _check_continuation(store, original)
     conv_id = original.conv_id
     empty_done = original.status == "done" and not original.last_response.strip()
     if original.mode == "dispatch" and not original.worktree_path:
@@ -210,11 +234,6 @@ def _retry_inputs(
         raise RuntimeError(f"Working directory for {conv_id} no longer exists or has been cleaned up: {original.cwd}")
     if original.mode == "dispatch" and original.worktree_path:
         _check_worktree_retry(store, original, original.worktree_path, refresh_active=refresh_active)
-    warnings = []
-    if sandbox_for(original) == "workspace-write":
-        allowed = original.allow_unsandboxed_write or allow_write_default(load_settings(store.repo_root), original.harness)
-        warnings.extend(check_write_dispatch(original.harness, allowed))
-
     prompt = original.original_prompt
     if prompt is None:
         # Older detached runs kept the original prompt only in the job payload.
@@ -264,7 +283,8 @@ def retry_peer(
         retry_cwd = str(store.repo_root)
     now = utc_now_iso()
     conv = ConversationRecord(
-        conv_id=new_id, harness=original.harness, mode=original.mode,
+        conv_id=new_id, harness=original.harness, mode=original.mode, role=original.role, peer=original.peer,
+        design_doc=original.design_doc,
         cwd=retry_cwd, worktree_path=original.worktree_path, branch_name=original.branch_name,
         base_sha=original.base_sha, effort=original.effort,
         model=original.model, timeout_sec=timeout_sec if timeout_sec is not None else original.timeout_sec,
@@ -287,6 +307,28 @@ def retry_peer(
     )
 
 
+def _check_continuation(store: TrioStore, conv: ConversationRecord) -> list[str]:
+    # Recheck current permissions against the saved client, even if the
+    # default client changed after this session was created.
+    settings = load_settings(store.repo_root)
+    if conv.role:
+        resolve_route(settings, conv.role, conv.mode, peer=conv.peer)
+    if sandbox_for(conv) == "workspace-write":
+        return check_write_dispatch(conv.harness, allow_write_default(settings, conv.harness))
+    return []
+
+
+def reply_eligible(store: TrioStore, conv: ConversationRecord) -> bool:
+    """Check the saved session and current reply policy without touching worker state."""
+    if not conv.resumable:
+        return False
+    try:
+        _check_continuation(store, conv)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return True
+
+
 def reply_peer(
     store: TrioStore,
     *,
@@ -301,6 +343,7 @@ def reply_peer(
     """Continue a conversation in its original mode."""
     conv = store.get_conversation(conv_id)
     reject_legacy_blocks(conv)
+    _check_continuation(store, conv)
     conv = refresh_worker_status(store, conv)
     cwd = Path(conv.cwd)
     if not cwd.is_dir():
@@ -313,20 +356,17 @@ def reply_peer(
         raise RuntimeError(f"Conversation {conv_id} is no longer resumable.")
 
     sandbox = sandbox_for(conv)
-    eff_effort = effort if effort is not None else conv.effort
-    eff_model = model if model is not None else conv.model
-    eff_timeout = timeout_sec if timeout_sec is not None else conv.timeout_sec
-    if eff_timeout is None or eff_effort is None:
-        defaults = run_defaults(load_settings(store.repo_root), conv.mode, conv.harness)
-        if eff_effort is None:
-            eff_effort = defaults.effort
-        if eff_timeout is None:
-            eff_timeout = defaults.timeout_sec
+    if effort is not None:
+        conv.effort = effort
+    if model is not None:
+        validate_peer_model(conv.peer, model)
+        conv.model = model
+    if timeout_sec is not None:
+        conv.timeout_sec = timeout_sec
+    if conv.timeout_sec is None:
+        conv.timeout_sec = run_defaults(load_settings(store.repo_root), conv.mode, conv.harness).timeout_sec
     run_id = f"reply_{conv_id}_t{conv.turn_count + 1}"
 
-    conv.effort = eff_effort
-    conv.model = eff_model
-    conv.timeout_sec = eff_timeout
     return _run_conversation(
         store, conv, message, background=background, run_id=run_id, sandbox=sandbox,
         mode="reply", session_id=conv.remote_session_id, adapter_override=adapter_override,
@@ -334,18 +374,17 @@ def reply_peer(
 
 
 def review_diff(
-    store: TrioStore, *, to: str = "codex", target_conv_id: str | None = None,
+    store: TrioStore, *, peer: Peer | None = None, to: str | None = None, target_conv_id: str | None = None,
     review: list[str] | None = None, focus: str | None = None,
     effort: str | None = None, model: str | None = None, timeout_sec: int | None = None,
     background: bool = False, files: list[str] | None = None,
     baseline_dir: str | Path | None = None, adapter_override: Any | None = None,
 ) -> RelayOutcome:
     conv, prompt = prepare_review(
-        store, to=to, target_conv_id=target_conv_id, review=review, focus=focus,
+        store, peer=peer, to=to, target_conv_id=target_conv_id, review=review, focus=focus,
         effort=effort, model=model, timeout_sec=timeout_sec, files=files, baseline_dir=baseline_dir,
     )
     if prompt is None:
-        conv.harness = adapter_override.name if adapter_override else conv.harness
         store.write_response(conv)
         store.save_conversation(conv)
         return RelayOutcome(conversation=conv, verdict=conv.verdict)

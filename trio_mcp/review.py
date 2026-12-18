@@ -6,7 +6,7 @@ import re
 import uuid
 from pathlib import Path
 
-from trio_mcp.config import load_settings, run_defaults
+from trio_mcp.config import Peer, load_settings, resolve_route, validate_peer_model
 from trio_mcp.delivery import comparison_base, diff_excerpt as bound_diff, capture_git_diff
 from trio_mcp.store import ConversationRecord, TrioStore, utc_now_iso
 from trio_mcp.workspace import review_files
@@ -30,7 +30,8 @@ def parse_review_verdict(text: str) -> str:
 def prepare_review(
     store: TrioStore,
     *,
-    to: str = "codex",
+    peer: Peer | None = None,
+    to: str | None = None,
     target_conv_id: str | None = None,
     review: list[str] | None = None,
     focus: str | None = None,
@@ -41,8 +42,8 @@ def prepare_review(
     baseline_dir: str | Path | None = None,
 ) -> tuple[ConversationRecord, str | None]:
     """Build a fresh review conversation and its supplied diff or file inputs."""
-    harness_name = to.strip().lower()
-    cfg = run_defaults(load_settings(store.repo_root), "review", harness_name)
+    cfg = resolve_route(load_settings(store.repo_root), "review", "review", peer=peer, to=to)
+    validate_peer_model(peer, model)
     eff_effort = effort if effort is not None else cfg.effort
     eff_model = model if model is not None else cfg.model
     eff_timeout = timeout_sec if timeout_sec is not None else cfg.timeout_sec
@@ -50,13 +51,15 @@ def prepare_review(
     review_root = store.repo_root
     base_sha = None
     target_conv = None
-    if target_conv_id:
+    if review is None and target_conv_id:
         target_conv = store.get_conversation(target_conv_id)
         review_root = Path(target_conv.worktree_path or target_conv.cwd)
         base_sha = comparison_base(target_conv)
 
     store.init_workspace()
-    if review:
+    if review == []:
+        diff_stat, diff_excerpt = capture_git_diff(review_root)
+    elif review is not None:
         targets, paths = [], []
         for entry in dict.fromkeys(review):
             try:
@@ -93,7 +96,9 @@ def prepare_review(
     now = utc_now_iso()
     conv = ConversationRecord(
         conv_id=conv_id,
-        harness=harness_name,
+        peer=peer,
+        harness=cfg.harness,
+        role=cfg.role,
         mode="review",
         cwd=str(review_root),
         effort=eff_effort,

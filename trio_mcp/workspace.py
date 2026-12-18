@@ -492,6 +492,14 @@ def forbidden_write_paths(cwd: Path, paths: list[str]) -> list[str]:
     return forbidden
 
 
+def write_design_doc(worktree: Path, relative: str, text: str) -> None:
+    """Revalidate the actual snapshot before atomically publishing the host-written document."""
+    target = safe_target(worktree, relative)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    mode = target.stat().st_mode if target.is_file() else None
+    _replace_file(target, text.encode("utf-8"), mode, verify=lambda: safe_target(worktree, relative))
+
+
 def _segments(path: str) -> list[str]:
     return (path.casefold() if os.name == "nt" else path).split("/")
 
@@ -639,9 +647,10 @@ def _review_text(path: Path) -> tuple[str, bool]:
     return text, len(data) > limit
 
 
-def review_files(cwd: Path, files: list[str], baseline: Path | None) -> tuple[str, str]:
+def review_files(cwd: Path, files: list[str], baseline: Path | None, *, limit: int | None = None) -> tuple[str, str]:
     parts = []
     names = []
+    used = 0
     for name in files:
         supplied = Path(name)
         if supplied.is_absolute() and not supplied.is_relative_to(cwd):
@@ -652,6 +661,8 @@ def review_files(cwd: Path, files: list[str], baseline: Path | None) -> tuple[st
         previous = scoped_file(baseline, rel) if baseline else None
         if not path.is_file() and not (previous and previous.is_file()):
             raise ValueError(f"Review file does not exist: {rel}")
+        if limit is not None and used > limit:
+            continue
         after, after_truncated = _review_text(path)
         if previous is None:
             parts.append(f"--- FILE {rel} ---\n{after}\n--- END FILE {rel} ---\n")
@@ -661,10 +672,16 @@ def review_files(cwd: Path, files: list[str], baseline: Path | None) -> tuple[st
             diff = _text_diff(rel, before, after, previous.is_file(), path.is_file())
             scope = "the reviewed prefixes" if before_truncated or after_truncated else "both directories"
             parts.append(diff or f"{rel} has identical content in {scope}.\n")
+        used += len(parts[-1]) + 1
         for label, truncated in (("current file", after_truncated), ("baseline", before_truncated)):
             if truncated:
                 parts.append(f"[TRUNCATED {rel}: {label} after 262144 bytes]\n")
-    return "\n".join(names), "\n".join(parts)
+                used += len(parts[-1]) + 1
+    text = "\n".join(parts)
+    if limit is not None and len(text) > limit:
+        notice = "\n[TRUNCATED repository files]"[:limit]
+        text = text[:limit - len(notice)] + notice
+    return "\n".join(names), text
 
 
 def _text_diff(rel: str, before: str, after: str, existed: bool, exists: bool = True) -> str:
