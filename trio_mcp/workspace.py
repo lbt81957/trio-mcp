@@ -11,9 +11,11 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 import uuid
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from fnmatch import fnmatchcase
 from io import BytesIO
 from pathlib import Path, PureWindowsPath
@@ -28,6 +30,21 @@ CACHE_PATHSPECS = tuple(f":(top,exclude,glob)**/{name}/**" for name in CACHE_DIR
     ":(top,exclude,glob)**/*.pyc",
 )
 LEGACY_EXCLUDE_BLOCK = ("/\n".join(CACHE_DIRECTORIES) + "/\n*.pyc\n").encode("ascii")
+_git_deadline: ContextVar[float | None] = ContextVar("git_deadline", default=None)
+
+
+class GitTimeout(RuntimeError):
+    """A timed out root probe must not be mistaken for a non-Git directory."""
+
+
+@contextmanager
+def git_budget(seconds: float):
+    """Share one foreground deadline across Git commands in this request only."""
+    token = _git_deadline.set(time.monotonic() + seconds)
+    try:
+        yield
+    finally:
+        _git_deadline.reset(token)
 
 
 def git_environment(index_file: Path | None = None, object_dir: Path | None = None) -> dict[str, str]:
@@ -44,13 +61,17 @@ def git_run(
     data: bytes | None = None, index_file: Path | None = None, object_dir: Path | None = None,
     timeout_sec: float = 120,
 ) -> subprocess.CompletedProcess:
+    if (deadline := _git_deadline.get()) is not None:
+        timeout_sec = min(timeout_sec, deadline - time.monotonic())
+        if timeout_sec <= 0:
+            raise GitTimeout("Git preparation exceeded the foreground time limit. Use the Trio CLI for large operations.")
     try:
         result = subprocess.run(
             ["git", "--no-optional-locks", "-C", str(cwd), *args], input=data, env=git_environment(index_file, object_dir),
             capture_output=True, check=False, creationflags=CREATE_NO_WINDOW, timeout=timeout_sec,
         )
     except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"Git {' '.join(args[:2])} timed out after {timeout_sec}s in {cwd}") from exc
+        raise GitTimeout(f"Git {' '.join(args[:2])} timed out after {timeout_sec:.3g}s in {cwd}") from exc
     except FileNotFoundError as exc:
         raise RuntimeError("Git executable not found. Install Git and add it to PATH.") from exc
     if check and result.returncode:
@@ -69,6 +90,8 @@ def git_root(cwd: Path) -> Path:
 def find_git_root(path: Path) -> Path | None:
     try:
         return git_root(path)
+    except GitTimeout:
+        raise
     except (OSError, RuntimeError, ValueError):
         return None
 
@@ -249,7 +272,9 @@ def worker_patch(cwd: Path, base: str) -> tuple[bytes, list[str]]:
         return git_patch(cwd, base, tree, object_dir=objects), changed_git_paths(cwd, base, tree, object_dir=objects)
 
 
-def apply_worker_patch(cwd: Path, patch: bytes, paths: list[str]) -> list[str]:
+def apply_worker_patch(
+    cwd: Path, patch: bytes, paths: list[str], *, before_install: Callable[[], None] | None = None,
+) -> list[str]:
     if not patch:
         return []
     with _temporary_index(cwd) as index:
@@ -294,6 +319,8 @@ def apply_worker_patch(cwd: Path, patch: bytes, paths: list[str]) -> list[str]:
         for rel, replacement in installs.items():
             if rel in backups:
                 _preserve_untouched_lines(cwd, rel, before, after, backups[rel], replacement)
+        if before_install is not None:
+            before_install()
         with _file_transaction() as (rollback, conflicts):
             for rel in sorted(touched, key=lambda path: path in installs):
                 target = safe_target(cwd, rel)

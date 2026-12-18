@@ -11,7 +11,6 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -30,7 +29,7 @@ from trio_mcp.delivery import (
 )
 from trio_mcp.housekeeping import start_auto_gc
 from trio_mcp.review import REVIEW_INSTRUCTION, parse_review_verdict
-from trio_mcp.store import IN_PROGRESS, ConversationRecord, TrioStore, reject_legacy_blocks, utc_now_iso
+from trio_mcp.store import IN_PROGRESS, ConversationRecord, StoreBusyError, TrioStore, reject_legacy_blocks, utc_now_iso
 from trio_mcp.workspace import remove_read_only, write_design_doc
 
 logger = logging.getLogger(__name__)
@@ -308,7 +307,6 @@ def _launch_background_job(
         "mode": mode,
         "session_id": session_id,
         "status": "queued",
-        "await_launch": True,
     }
     conv.status = "queued"
     conv.pid = None
@@ -360,7 +358,13 @@ def _launch_background_job(
                 except OSError:
                     logger.exception("Could not write response file for %s", conv_id)
     else:
-        store.set_worker_pid(conv_id, run_id, proc.pid)
+        try:
+            store.set_worker_pid(conv_id, run_id, proc.pid)
+            return store.get_conversation(conv_id)
+        except StoreBusyError:
+            # The job already exists. The worker also publishes its PID. A launch
+            # error here could cause the caller to submit the same work twice.
+            return conv
     return store.get_conversation(conv_id)
 
 
@@ -393,9 +397,9 @@ def is_pid_alive(pid: int) -> bool:
         try:
             result = subprocess.run(
                 [str(ps), "-p", str(pid), "-o", "stat="], cwd=ps.parent, capture_output=True, check=False,
-                creationflags=CREATE_NO_WINDOW,
+                creationflags=CREATE_NO_WINDOW, timeout=0.5,
             )
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             pass
         else:
             return not result.stdout.lstrip().startswith(b"Z")
@@ -409,7 +413,7 @@ def refresh_worker_status(store: TrioStore, conv: ConversationRecord) -> Convers
             latest = store.get_conversation(conv.conv_id)
             if latest.status in IN_PROGRESS and latest.pid == conv.pid and latest.run_id == conv.run_id:
                 return latest.model_copy(update={
-                    "status": "failed", "error": error, "last_summary": error,
+                    "status": "failed", "error": error, "last_summary": error, "last_response": "",
                     "verdict": "UNKNOWN" if latest.mode == "review" else latest.verdict,
                 })
             conv = latest
@@ -587,32 +591,22 @@ def _wait_for_pid_or_sleep(pid: int | None, seconds: float) -> bool:
 
 def wait_for_conversation(
     store: TrioStore, conv_id: str, wait_sec: float, *, interval: float = 1,
-    on_tick: Callable[[ConversationRecord, float], None] | None = None,
-    response_only: bool = False,
 ) -> ConversationRecord:
-    started = time.monotonic()
-    deadline = started + max(wait_sec, 0)
-    last_tick = started
-    read = store.get_response if response_only else store.get_conversation
-    conv = refresh_worker_status(store, read(conv_id))
+    """Wait only for an explicit CLI wait request."""
+    deadline = time.monotonic() + max(wait_sec, 0)
+    conv = refresh_worker_status(store, store.get_conversation(conv_id))
     last_fp = _db_fingerprint(store.db_path)
-    while True:
-        now = time.monotonic()
-        remaining = deadline - now
-        if conv.status not in IN_PROGRESS or remaining <= 0:
-            return conv
-        if on_tick is not None and now - last_tick >= 5:
-            on_tick(conv, now - started)
-            last_tick = now
-        sleep_sec = min(interval, remaining)
-        if on_tick is not None:
-            sleep_sec = min(sleep_sec, max(0, last_tick + 5 - time.monotonic()))
-        if _wait_for_pid_or_sleep(conv.pid, sleep_sec):
+    while conv.status in IN_PROGRESS:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if _wait_for_pid_or_sleep(conv.pid, min(interval, remaining)):
             last_fp = None
         fp = _db_fingerprint(store.db_path)
         if conv.pid is None or fp is None or fp != last_fp or not is_pid_alive(conv.pid):
-            conv = refresh_worker_status(store, read(conv_id))
+            conv = refresh_worker_status(store, store.get_conversation(conv_id))
             last_fp = fp
+    return conv
 
 
 def read_log_tail(store: TrioStore, conv: ConversationRecord, tail_lines: int) -> str:
@@ -744,13 +738,19 @@ def run_conversation(
     run_id = f"{mode}_{conv.conv_id}"
     if session_id:
         run_id += f"_t{conv.turn_count + 1}"
+        # A follow-up shares the conversation ID. Never publish the previous
+        # turn's answer or verdict if this worker dies before producing one.
+        conv.last_response = conv.last_summary = ""
+        conv.verdict = None
+        if conv.mode == "dispatch":
+            conv.changed_paths = []
+            conv.diff_stat = conv.diff_excerpt = ""
     if conv.mode == "dispatch":
         conv.acceptance = None
         conv.diff_status = "unknown"
         conv.warnings = [warning for warning in conv.warnings if not warning.startswith(EMPTY_RESPONSE_UNVERIFIED)]
         if conv.error_code == ACCEPTANCE_FAILED:
             conv.warnings = [warning for warning in conv.warnings if warning != conv.error]
-            conv.last_summary = conv.last_response[:300]
     if background:
         conv = _launch_background_job(store, conv, prompt, run_id=run_id, mode=mode, session_id=session_id)
         turn = None

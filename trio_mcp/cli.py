@@ -269,7 +269,7 @@ def ask(
     """Ask a read-only question."""
     bg = _background(bg, sync)
     peer, prompt = _peer_prompt(args, to, role)
-    store = TrioStore(repo)
+    store = TrioStore(repo, nonblocking=bg)
     out = ask_peer(
         store, prompt=prompt, peer=peer, role=role, targets=files, to=to,
         effort=effort, model=model, timeout_sec=timeout, background=bg,
@@ -291,7 +291,7 @@ def reply(
 ) -> None:
     """Continue a conversation or retry an eligible run."""
     bg = _background(bg, sync)
-    store = TrioStore(repo)
+    store = TrioStore(repo, nonblocking=bg)
     if message is None:
         if effort is not None or model is not None:
             raise ValueError("A follow-up message is required to override effort or model.")
@@ -328,7 +328,7 @@ def dispatch(
     """Dispatch coding/testing to an isolated git worktree."""
     bg = _background(bg, sync)
     peer, prompt = _peer_prompt(args, to)
-    store = TrioStore(repo)
+    store = TrioStore(repo, nonblocking=bg)
     out = dispatch_peer(
         store, prompt=prompt, peer=peer, to=to, use_worktree=worktree, snapshot=snapshot,
         effort=effort, model=model, timeout_sec=timeout, background=bg, accept_cmd=accept_cmd,
@@ -355,7 +355,7 @@ def review(
     """Run zero-context independent code review on current repo or worker diff."""
     bg = _background(bg, sync)
     peer = _peer(peer, to)
-    store = TrioStore(repo)
+    store = TrioStore(repo, nonblocking=bg)
     out = review_diff(
         store, peer=peer, to=to, target_conv_id=target, focus=focus, effort=effort, timeout_sec=timeout,
         files=files or None, baseline_dir=baseline_dir, background=bg,
@@ -370,7 +370,7 @@ def result(
     response_only: bool = typer.Option(False, "--response-only", help="Return unabridged answers without diagnostics."),
 ) -> None:
     """Read compact JSON now. Running jobs are reported without waiting."""
-    rows = read_results(TrioStore(repo, read_only=True), ids, response_only=response_only)
+    rows = read_results(TrioStore(repo, read_only=True, nonblocking=True), ids, response_only=response_only)
     _emit(rows[0] if len(rows) == 1 else {"results": rows})
     if any(row.get("error_code") == "not_found" for row in rows):
         raise typer.Exit(3)
@@ -386,7 +386,7 @@ def status(
     limit: int = typer.Option(15, "--limit", help="Max rows when listing."),
 ) -> None:
     """Show one conversation/job in detail or list recent relay records."""
-    store = TrioStore(repo, read_only=True)
+    store = TrioStore(repo, read_only=True, nonblocking=True)
     if conv_id:
         conv = refresh_worker_status(store, store.get_conversation(conv_id))
         typer.echo(json.dumps(status_record(store, conv), ensure_ascii=False, indent=2))
@@ -515,7 +515,7 @@ def apply(
     """Apply a finished worker's patch to the caller's working tree."""
     try:
         result = apply_worktree(
-            TrioStore(repo), conv_id, include_ignored=include_ignored or None, overwrite_ignored=overwrite_ignored,
+            TrioStore(repo, nonblocking=True), conv_id, include_ignored=include_ignored or None, overwrite_ignored=overwrite_ignored,
         )
     except (KeyError, OSError, RuntimeError, ValueError) as exc:
         console.print(f"[red]Error:[/red] {escape(str(exc))}")
@@ -616,8 +616,6 @@ def _codex_registration(text: str, name: str, exe: str, args: list[str]) -> str:
 
     start = headers[0] + 1
     replacements = {"command": exe, "args": args}
-    if "tool_timeout_sec" not in entry:
-        replacements["tool_timeout_sec"] = 360
     pending = replacements.copy()
     for index in range(start, len(lines)):
         line = lines[index]
@@ -780,13 +778,12 @@ def setup_mcp(
         console.print(f"[bold]Executable:[/bold] {exe} {' '.join(args)}")
         if "antigravity" in targets:
             ag_path = Path.home() / ".gemini" / "config" / "mcp_config.json"
-            snippet = {"mcpServers": {name: {"command": exe, "args": args, "timeoutSeconds": 360}}}
+            snippet = {"mcpServers": {name: {"command": exe, "args": args}}}
             console.print(f"\n[bold]Antigravity ({ag_path}):[/bold]\n{json.dumps(snippet, indent=2)}")
         if "claude" in targets:
             console.print(f"\n[bold]Claude Code:[/bold]\nclaude mcp add -s user {name} -- {exe} {' '.join(args)}")
         if "codex" in targets:
             console.print(f"\n[bold]Codex:[/bold]\ncodex mcp add {name} -- {exe} {' '.join(args)}")
-            console.print("Set tool_timeout_sec = 360 if absent.")
         console.print("\nRun again with [bold]--apply[/bold] to register automatically.")
         return
 
@@ -807,7 +804,7 @@ def setup_mcp(
                 registration = existing.setdefault("mcpServers", {}).setdefault(name, {})
                 if not isinstance(registration, dict):
                     raise ValueError(f"Expected a server configuration object for {name} in {ag_path}")
-                registration.update(command=exe, args=args, timeoutSeconds=360)
+                registration.update(command=exe, args=args)
                 ag_path.write_text(json.dumps(existing, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             else:
                 _register_mcp_cli(target_name, name, exe, args)

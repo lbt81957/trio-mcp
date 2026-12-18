@@ -8,6 +8,7 @@ import os
 import shlex
 import shutil
 import subprocess
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +16,7 @@ from trio_mcp.acceptance import ACCEPTANCE_FAILED, run_acceptance
 from trio_mcp.adapters import TurnResult
 from trio_mcp.adapters.base import HOST_LIMIT
 from trio_mcp.config import load_settings, snapshot_limit
-from trio_mcp.store import IN_PROGRESS, ConversationRecord, TrioStore, utc_now_iso
+from trio_mcp.store import IN_PROGRESS, ConversationRecord, StoreBusyError, TrioStore, utc_now_iso
 from trio_mcp.workspace import (
     CACHE_PATHSPECS, apply_worker_patch, changed_git_paths, commit_snapshot,
     copy_ignored_file, file_fingerprints, forbidden_write_paths, git_patch, git_paths,
@@ -26,6 +27,7 @@ from trio_mcp.workspace import (
 
 logger = logging.getLogger(__name__)
 IGNORED_REPORT_LIMIT = 30
+DIFF_PREVIEW_CHARS = 16_000
 IN_PLACE_WARNING = "In-place dispatch overlaps with active worker "
 
 
@@ -36,22 +38,26 @@ def capture_git_diff(
     if base_ref == "HEAD" and _git(work_dir, "rev-parse", "--verify", "HEAD", check=False).returncode:
         # An unborn branch has no HEAD. Compare against Git's empty tree.
         base_ref = _git(work_dir, "hash-object", "-t", "tree", os.devnull).stdout.strip()
-    stat = _git(work_dir, "diff", "--stat", base_ref, "--", *CACHE_PATHSPECS).stdout
+    stat = _git(work_dir, "diff", "--stat", "--no-ext-diff", "--no-textconv", base_ref, "--", *CACHE_PATHSPECS).stdout
     diff_parts = [_git(
         work_dir, "diff", "--no-color", "--no-ext-diff", "--no-textconv", base_ref, "--", *CACHE_PATHSPECS,
     ).stdout]
     untracked = sorted(set(untracked_paths(work_dir)))
+    used = len(diff_parts[0])
     for rel in untracked:
+        if used > DIFF_PREVIEW_CHARS:
+            break
         target = work_dir / rel
         if not target.is_symlink() and target.is_file():
             with target.open(encoding="utf-8", errors="replace") as file:
                 preview = file.read(2500)
             diff_parts.append(f"\n--- /dev/null\n+++ b/{rel}\n{preview}\n")
+            used += len(diff_parts[-1])
     status = [f"?? {rel}" for rel in untracked]
     return "\n".join(status + ([stat.strip()] if stat else [])), diff_excerpt("".join(diff_parts))
 
 
-def diff_excerpt(diff: str, limit: int = 16_000) -> str:
+def diff_excerpt(diff: str, limit: int = DIFF_PREVIEW_CHARS) -> str:
     if len(diff) > limit:
         notice = f"\n[TRUNCATED diff from {len(diff)} characters]"
         return diff[:limit - len(notice)] + notice
@@ -328,20 +334,31 @@ def _apply_worktree(
             "unsafe_paths": forbidden, **warnings,
         }
     patch_hash = hashlib.sha256(patch).hexdigest()
-    try:
-        touched = apply_worker_patch(source, patch, paths)
-    except (OSError, RuntimeError, ValueError) as exc:
-        return {
-            "ok": False, "conv_id": conv_id, "files_touched": [],
-            "error_code": "operation_failed", "error": str(exc), **warnings,
-        }
-    report = {}
-    if include_ignored is not None:
-        report = _deliver_ignored_files(target, source, conv, selected, overwrite_ignored)
-    if not conv.pending_ignored_paths:
-        conv.applied_at = utc_now_iso()
-        conv.applied_patch_hash = patch_hash
-    store.save_conversation(conv)
+    with ExitStack() as installation:
+        def reserve_write():
+            # Keep Git preflight outside SQLite. A short lock timeout must fire
+            # before the first file write, never at commit after delivery.
+            if store.nonblocking:
+                installation.enter_context(store.write_transaction(exclusive=True))
+
+        try:
+            touched = apply_worker_patch(source, patch, paths, before_install=reserve_write)
+        except StoreBusyError:
+            raise
+        except (OSError, RuntimeError, ValueError) as exc:
+            return {
+                "ok": False, "conv_id": conv_id, "files_touched": [],
+                "error_code": "operation_failed", "error": str(exc), **warnings,
+            }
+        if not touched:
+            reserve_write()  # An ignored-only delivery has no patch to install.
+        report = {}
+        if include_ignored is not None:
+            report = _deliver_ignored_files(target, source, conv, selected, overwrite_ignored)
+        if not conv.pending_ignored_paths:
+            conv.applied_at = utc_now_iso()
+            conv.applied_patch_hash = patch_hash
+        store.save_conversation(conv)
     if conv.pending_ignored_paths:
         hint = "Preserve the remaining ignored outputs before cleaning up the worktree."
     else:

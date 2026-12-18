@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import sys
-import time
 import traceback
 from pathlib import Path
 
@@ -27,13 +26,8 @@ def run_background_job(repo_root: Path, conv_id: str, job_file: Path, adapter_ov
         if not isinstance(job, dict):
             raise ValueError(f"Expected a job object in {job_file}")
         payload = job
-        # Let the launcher publish the PID before preparation starts.
-        deadline = time.monotonic() + 10
-        while payload.get("await_launch") and conv.pid is None and conv.status in IN_PROGRESS:
-            if time.monotonic() >= deadline:
-                raise RuntimeError("Background launcher did not publish the worker PID.")
-            time.sleep(0.01)
-            conv = store.get_conversation(conv_id)
+        # Claim this run in the transaction below even if the launcher was
+        # unable to publish its PID. Cancellation and run identity are checked there.
         mode = payload.get("mode", conv.mode)
         conv.run_id = payload["run_id"]
         conv.cwd = payload["cwd"]

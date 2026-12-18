@@ -12,7 +12,7 @@ from pathlib import Path
 from trio_mcp.acceptance import ACCEPTANCE_FAILED
 from trio_mcp.relay import reply_eligible, retry_eligible
 from trio_mcp.runner import read_log_tail, refresh_worker_status
-from trio_mcp.store import IN_PROGRESS, ConversationRecord, TrioStore
+from trio_mcp.store import IN_PROGRESS, ConversationRecord, StoreBusyError, TrioStore
 
 MAX_RESULT_ITEMS = 30
 
@@ -49,6 +49,7 @@ _ERROR_CODES = {
     KeyError: "not_found",
     ValueError: "invalid_argument",
     PermissionError: "permission_denied",
+    StoreBusyError: "busy",
     RuntimeError: "operation_failed",
     OSError: "operation_failed",
     sqlite3.Error: "operation_failed",
@@ -92,17 +93,20 @@ def read_results(
     if not ids or any(not cid.strip() for cid in ids):
         raise ValueError("Supply one or more non-empty conversation IDs.")
     read = store.get_response if response_only else store.get_conversation
-    results = []
-    for cid in ids:
+    results = {}
+    for cid in dict.fromkeys(ids):
         try:
             conv = refresh_worker_status(store, read(cid))
             item = response_result(conv) if response_only else conversation_result(
                 store, conv, full=full, batch=len(ids) > 1,
             )
+        except StoreBusyError:
+            # All IDs share one database. Never multiply a busy timeout by batch size.
+            raise
         except TOOL_ERRORS as exc:
             item = exception_result(exc, cid)
-        results.append(item)
-    return results
+        results[cid] = item
+    return [results[cid] for cid in ids]
 
 
 def conversation_result(
@@ -132,7 +136,6 @@ def conversation_result(
                 data["warnings"] = compact_warnings(conv.warnings)
             return data
         data.update(
-            wait_cmd=_cli_command(store, "wait", conv.conv_id, "--compact"),
             cancel_cmd=_cli_command(store, "cancel", conv.conv_id),
             command_shell="powershell" if os.name == "nt" else "sh",
         )
@@ -146,8 +149,9 @@ def conversation_result(
         data["warnings"] = conv.warnings if full else compact_warnings(conv.warnings)
     if full:
         data["summary"] = summary[:600]
-        if not running or not conv.last_response:
-            data["response_path"] = str(store.response_path(conv.conv_id))
+        path = store.response_path(conv.conv_id)
+        if use_response or not path.exists():
+            data["response_path"] = str(path)
         for key in (
             "peer", "role", "harness", "mode", "model", "effort", "timeout_sec", "design_doc",
             "cwd", "worktree_path", "branch_name", "turn_count", "last_response", "diff_stat",
@@ -187,6 +191,7 @@ def conversation_result(
     if not running and (full or conv.status != "done" or not conv.last_response.strip()):
         if reply_eligible(store, conv):
             data["resumable"] = True
-        if retry_eligible(store, conv):
+        # Verifying a worktree retry walks Git state. Do that only on an actual retry.
+        if not (conv.mode == "dispatch" and conv.worktree_path) and retry_eligible(store, conv):
             data["retryable"] = True
     return data

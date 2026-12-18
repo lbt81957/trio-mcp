@@ -20,10 +20,16 @@ from trio_mcp.workspace import canonical_repo
 
 
 IN_PROGRESS = {"queued", "running"}
+# Allow a short SQLite commit to finish without tying up the host behind a long transaction.
+_FOREGROUND_DB_TIMEOUT = 0.1
 ConversationStatus = Literal["queued", "running", "done", "failed", "timeout"]
 _INITIALIZED_DBS: dict[Path, tuple[int, int, int]] = {}
 # An in-place overwrite can preserve both file identity and creation time on Windows.
 _INITIALIZED_DB_CONTENTS: dict[Path, tuple[int, int]] = {}
+
+
+class StoreBusyError(RuntimeError):
+    """A foreground request could not take a required lock promptly."""
 
 
 def utc_now_iso() -> str:
@@ -111,8 +117,9 @@ def reject_legacy_blocks(conv: ConversationRecord) -> None:
 class TrioStore:
     """SQLite persistence under <repo>/.trio/state.db."""
 
-    def __init__(self, repo_root: Path, *, read_only: bool = False):
-        self.repo_root = canonical_repo(repo_root)
+    def __init__(self, repo_root: Path, *, read_only: bool = False, nonblocking: bool = False, resolved: bool = False):
+        self.repo_root = repo_root if resolved else canonical_repo(repo_root)
+        self.nonblocking = nonblocking
         self.trio_dir = self.repo_root / ".trio"
         self.db_path = self.trio_dir / "state.db"
         self.logs_dir = self.trio_dir / "logs"
@@ -153,11 +160,18 @@ class TrioStore:
                     except OSError as exc:
                         if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
                             raise
+                        if self.nonblocking:
+                            raise StoreBusyError("Another Trio operation is using the worktree.") from exc
                         time.sleep(0.05)
             else:
                 import fcntl
 
-                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                try:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | (fcntl.LOCK_NB if self.nonblocking else 0))
+                except OSError as exc:
+                    if self.nonblocking and exc.errno in {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK}:
+                        raise StoreBusyError("Another Trio operation is using the worktree.") from exc
+                    raise
             token = self._worktree_locked.set(True)
             try:
                 yield
@@ -173,19 +187,33 @@ class TrioStore:
         if self.read_only:
             raise RuntimeError("Cannot modify the state through a read-only store.")
         self.trio_dir.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn = sqlite3.connect(self.db_path, timeout=_FOREGROUND_DB_TIMEOUT if self.nonblocking else 30.0)
         conn.row_factory = sqlite3.Row
         return conn
 
     @contextmanager
-    def write_transaction(self):
+    def _connection(self, uri: str | None = None):
+        """Include statement and commit failures when reporting a busy database."""
+        try:
+            conn = self._connect() if uri is None else sqlite3.connect(
+                uri, uri=True, timeout=_FOREGROUND_DB_TIMEOUT if self.nonblocking else 5.0,
+            )
+            with closing(conn), conn:
+                yield conn
+        except sqlite3.OperationalError as exc:
+            if self.nonblocking and (getattr(exc, "sqlite_errorcode", 0) & 0xff) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+                raise StoreBusyError("Another Trio operation is using the state database.") from exc
+            raise
+
+    @contextmanager
+    def write_transaction(self, *, exclusive: bool = False):
         """Exclude new runs while modifying artifacts referenced by the store."""
         if self._transaction.get() is not None:
             yield
             return
         self._ensure_initialized()
-        with closing(self._connect()) as conn, conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self._connection() as conn:
+            conn.execute("BEGIN EXCLUSIVE" if exclusive else "BEGIN IMMEDIATE")
             token = self._transaction.set(conn)
             try:
                 yield
@@ -198,7 +226,7 @@ class TrioStore:
             yield transaction
             return
         self._ensure_initialized()
-        with closing(self._connect()) as conn, conn:
+        with self._connection() as conn:
             yield conn
 
     @contextmanager
@@ -208,7 +236,7 @@ class TrioStore:
             return
         if not self.read_only:
             self._ensure_initialized()
-            with closing(self._connect()) as conn:
+            with self._connection() as conn:
                 yield conn
             return
 
@@ -218,7 +246,7 @@ class TrioStore:
 
         uri = self.db_path.as_uri() + "?mode=ro"
         try:
-            with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+            with self._connection(uri) as conn:
                 # Set this before the first access so SQLite never creates a shared WAL index.
                 conn.execute("PRAGMA locking_mode=EXCLUSIVE")
                 try:
@@ -239,7 +267,7 @@ class TrioStore:
                     continue
                 if pending:
                     raise RuntimeError("SQLite state still needs recovery or checkpointing. Retry after the writer closes.")
-            with closing(sqlite3.connect(uri + "&immutable=1", uri=True, timeout=5.0)) as conn:
+            with self._connection(uri + "&immutable=1") as conn:
                 yield conn if self._readable_state_table(conn) else None
         except sqlite3.Error as exc:
             raise RuntimeError(f"Could not read trio state: {exc}") from exc
@@ -265,7 +293,7 @@ class TrioStore:
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self.worktrees_dir.mkdir(parents=True, exist_ok=True)
         self.scratch_ctx_dir.mkdir(parents=True, exist_ok=True)
-        with closing(self._connect()) as conn, conn:
+        with self._connection() as conn:
             # A new process or a changed database needs a schema read, not a write
             # transaction, when another process has already initialized the store.
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(conversations)")}
@@ -516,19 +544,22 @@ class TrioStore:
             conn.executemany("DELETE FROM conversations WHERE conv_id = ?", ((conv_id,) for conv_id in conv_ids))
 
     def vacuum(self) -> None:
-        with closing(self._connect()) as conn:
+        with self._connection() as conn:
             conn.execute("VACUUM")
 
     def set_worker_pid(self, conv_id: str, run_id: str, pid: int) -> None:
-        self._ensure_initialized()
-        with closing(self._connect()) as conn, conn:
-            conn.execute("UPDATE conversations SET pid = ? WHERE conv_id = ? AND run_id = ?", (pid, conv_id, run_id))
+        with self._write_connection() as conn:
+            conn.execute(
+                "UPDATE conversations SET pid = ? WHERE conv_id = ? AND run_id = ? "
+                "AND pid IS NULL AND status IN ('queued', 'running')",
+                (pid, conv_id, run_id),
+            )
 
     def fail_running_worker(self, conv_id: str, pid: int | None, error: str) -> bool:
         with self._write_connection() as conn:
             result = conn.execute(
                 """
-                UPDATE conversations SET status = 'failed', error = ?, last_summary = ?, updated_at = ?,
+                UPDATE conversations SET status = 'failed', error = ?, last_summary = ?, last_response = '', updated_at = ?,
                     verdict = CASE WHEN mode = 'review' THEN 'UNKNOWN' ELSE verdict END
                 WHERE conv_id = ? AND status IN ('queued', 'running') AND pid IS ?
                 """,

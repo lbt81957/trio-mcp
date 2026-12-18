@@ -53,7 +53,7 @@ trio result conv_12345678 wrk_90abcdef
 
 修改完成后，用 `trio review claude --target wrk_90abcdef` 发起独立审查。查看审查结果和 `trio diff wrk_90abcdef` 后，再决定是否用 `trio apply wrk_90abcdef` 应用补丁。CLI 派发默认从 HEAD 开始，`--snapshot working` 会带上当前工作区改动。
 
-**从旧版升级时请留意返回方式。** `ask`、`dispatch`、`review`、`reply` 默认在后台运行，立即返回精简 JSON。旧命令中的 `--bg` 仍有效。需要等待结果时加 `--sync`。`--json` 只控制输出详略，依赖同步 JSON 的脚本请改用 `--sync --json`。
+**CLI 升级说明**　`ask`、`dispatch`、`review`、`reply` 默认启动后台任务并返回精简 JSON。旧命令中的 `--bg` 仍有效。`--json` 只控制输出详略。仅当脚本需要同步等待任务完成时，才使用 `--sync --json`。
 
 ## 安装与上手
 
@@ -76,7 +76,7 @@ trio setup-skill                       # 预览安装位置
 trio setup-skill --target all --apply   # 也可只选 claude、codex 或 antigravity
 ```
 
-确保宿主能从 PATH 找到 `trio`，安装后重新打开会话。若宿主支持完成通知，可在后台运行 `trio wait ID --compact`。在 Claude Code 的 Bash 工具中使用 `run_in_background=true`。
+确保宿主能从 PATH 找到 `trio`，安装后重新打开会话。若需要完成通知，仅在支持通知的宿主后台运行 `trio wait ID --compact`。在 Claude Code 的 Bash 工具中使用 `run_in_background=true`。否则继续手头的工作，按需用 `trio result ID` 取回结果，避免轮询或在前台执行 `sleep`。
 
 ## 可选的 MCP 接入
 
@@ -85,10 +85,10 @@ trio setup-skill --target all --apply   # 也可只选 claude、codex 或 antigr
 | 宿主 | 注册方式 |
 | :--- | :--- |
 | Claude Code | `claude mcp add -s user trio -- <trio_exe> mcp` |
-| Codex（桌面端 / CLI） | `codex mcp add trio -- <trio_exe> mcp`。若未设置超时，注册时会写入 `tool_timeout_sec = 360`。 |
+| Codex（桌面端 / CLI） | `codex mcp add trio -- <trio_exe> mcp` |
 | Antigravity（IDE / CLI） | 在 `~/.gemini/config/mcp_config.json` 中写入 `mcpServers.trio` |
 
-注册服务器或升级 `trio` 后，请重启 MCP 宿主。[AI 安装指南](docs/ai-install.md) 也介绍了如何用 `venv` 安装。
+注册时保留宿主的超时设置，后台任务的运行时限单独配置。注册服务器或升级 `trio` 后，请重启 MCP 宿主。[AI 安装指南](docs/ai-install.md) 也介绍了如何用 `venv` 安装。
 
 ## MCP 工具
 
@@ -97,7 +97,7 @@ trio setup-skill --target all --apply   # 也可只选 claude、codex 或 antigr
 | `trio_ask` | `prompt`、`to`、`task`、`targets`、`repo_path` | 发起只读咨询，或审查 worker 的改动及指定文件。 |
 | `trio_dispatch` | `prompt`、`to`、`worktree`、`accept_cmd`、`design_doc`、`repo_path` | 派发修改任务或生成设计文档，可在宿主机运行验收命令。 |
 | `trio_reply` | `conv_id`、`message`、`repo_path` | 沿用原任务模式继续对话。省略消息可重试符合条件的任务。 |
-| `trio_status` | `conv_id`、`wait_sec`、`full`、`response_only`、`repo_path` | 查询一个或多个任务，省略编号可查看角色和最近任务。 |
+| `trio_status` | `conv_id`、`full`、`response_only`、`repo_path` | 读取一个或多个任务的当前状态，省略编号可查看角色和最近任务。 |
 | `trio_apply` | `conv_id`、`include_ignored`、`repo_path` | 应用 worktree 补丁，并可复制匹配的 Git 忽略文件。 |
 
 `trio_ask` 只需提供 `prompt`。用 `to` 点名执行者，用 `task="review"` 发起独立审查。以下示例可分别调用，请替换为实际任务编号。
@@ -115,7 +115,8 @@ trio_apply(conv_id="wrk_ab12cd34", include_ignored=["results/**"])
 - **提供上下文**。在 `targets` 指定仓库文件，最多提供 64,000 个字符。Antigravity 的只读任务在隔离目录中运行，请明确传入所需文件。
 - **独立审查**。`targets` 接受任务编号、文件路径或两者组成的列表。省略或传 `[]` 时审查仓库的 diff。结果为 `PASS`、`REVISE` 或 `UNKNOWN`。
 - **指定仓库**。`repo_path="."` 时依次查找宿主工作区唯一的 Git 根目录、`TRIO_DEFAULT_REPO`、服务端当前目录所属的 Git 根目录。多个仓库需要显式指定路径。显式传入路径或出错时，精简结果会包含 `repo`。
-- **取回结果**。默认提交后立即返回，稍后用 `trio_status` 查询。点名派发的任务会在列表和详情里显示 `peer`。传入编号列表会按顺序返回 `results`。单个编号可显式设置 `wait_sec`，最长 300 秒。运行中的 `wait_cmd` 和 `cancel_cmd` 仅在 `full=True` 时提供。升级时检查已有的用户和仓库配置，非零等待值仍会生效。
+- **后台任务**。MCP 提交任务后不会等待它完成，也不会把等待时间当作进度上报。本地 Git 操作、文件读取和补丁应用仍需时间，宿主也可能显示自己的计时器。
+- **取回结果**。`trio_status` 每次只读取当前状态。传入编号列表会按顺序返回 `results`。点名派发的任务会在列表和详情里显示 `peer`。运行中的任务可用 `full=True` 查看 `cancel_cmd`。遇到 `error_code="busy"` 时，稍后按编号查询或查看最近任务，避免自动重复提交。
 - **读取长回复**。单项回复超过 4,000 字符（设计任务为 6,000）时，返回前 300 字符和可用的 Markdown 文件路径。CLI 和 MCP 批量查询时，超过 600 字符的回复只展示前 300 字符。用 `response_only=True` 读取完整回复，用 `full=True` 查看 diff 和诊断信息。
 - **隔离快照与验收**。派发默认基于当前工作区已跟踪改动和预算内的未忽略文件创建独立 worktree（快照预算默认 200 MB，跳过文件会提示）。若设 `worktree=False` 原地运行且已有其他任务也在同一仓库原地运行，会发出并发警告。验收命令直接在 worker 目录执行，优先使用原仓库的 `.venv` 或 `venv`。验收失败时返回 `acceptance_failed` 和警告，并保留 worker 的状态与补丁。
 - **安全重试**。省略 `trio_reply` 的消息时，符合条件的失败、超时或空回复任务会在新会话中重跑原始提示。使用 worktree 的任务要求已记录的 diff 和当前 worktree 均无改动。原地任务仅在遇到 `host_limit` 且确认本轮未改动任何文件时可重试。
@@ -126,11 +127,11 @@ CLI 的位置参数和 MCP 的 `to` 可选 `claude`、`codex`、`gemini`、`agy-
 
 用 `trio roles` 查看默认配置。旧的 CLI `--role` 和 MCP 的 `task` 仍可选用。`design` 默认使用 Antigravity 中的 Claude，不再附加架构设计提示。`[roles.design]` 和 `[roles.second_opinion]` 的 `enabled` 分别控制 `agy-claude` 和 `gemini`。两者默认开启，升级后已有的 `enabled = false` 仍生效。
 
-角色的 `backend`、`enabled` 和 `allow_design_doc` 只能写在用户配置 `~/.trio-mcp/roles.toml` 中。仓库配置 `<repo>/.trio/roles.toml` 可以覆盖模型、推理强度、超时和等待时间。
+角色的 `backend`、`enabled` 和 `allow_design_doc` 只能写在用户配置 `~/.trio-mcp/roles.toml` 中。仓库配置 `<repo>/.trio/roles.toml` 可以覆盖模型、推理强度和后台任务的运行时限。
+
+**MCP 升级说明**　请从 `trio_status` 调用中移除 `wait_sec`，即使传入零也会触发参数校验错误。旧配置中的 `sync_wait_sec` 和 `dispatch_wait_sec` 会被忽略。服务器不再返回 `wait_cmd`。
 
 ```toml
-sync_wait_sec = 0
-dispatch_wait_sec = 0
 auto_gc = true
 
 [roles.design]
@@ -168,7 +169,7 @@ timeout_sec = 1800
 
 用 `trio status` 找回最近的任务编号，`trio result ID --response-only` 读取完整回复，`trio cancel ID` 停止运行中的任务。完整回复存入 SQLite，并另存为 Markdown。
 
-用 `trio review --file PATH --baseline-dir PATH` 与基线目录中的文件对比，用 `trio wait ID` 等待任务结束，用 `trio diff ID` 查看 worktree 的改动。`trio wait ID --compact` 输出与 MCP 一致的精简结果，`--json` 输出完整记录。需要覆盖内容不同的 Git 忽略文件时，可运行 `trio apply ID --include-ignored GLOB --overwrite-ignored`。
+用 `trio review --file PATH --baseline-dir PATH` 与基线目录中的文件对比，用 `trio diff ID` 查看 worktree 的改动。需要覆盖内容不同的 Git 忽略文件时，可运行 `trio apply ID --include-ignored GLOB --overwrite-ignored`。仅在明确需要阻塞等待时使用 `trio wait ID`，加 `--compact` 输出精简结果，加 `--json` 输出完整记录。
 
 ## 开发
 

@@ -13,10 +13,6 @@ SUPPORTED_HARNESSES = ("codex", "claude", "agy")
 Harness = Literal["codex", "claude", "agy"]
 Peer = Literal["claude", "codex", "gemini", "agy-claude"]
 PEERS = get_args(Peer)
-DEFAULT_SYNC_WAIT_SEC = 0
-DEFAULT_DISPATCH_WAIT_SEC = 0
-MAX_SYNC_WAIT_SEC = 300
-MAX_STATUS_WAIT_SEC = 300
 ROLE_MODES = {
     "design": "ask", "technical": "ask", "review": "review",
     "implementation": "dispatch", "second_opinion": "ask",
@@ -235,21 +231,6 @@ def _boolean(name: str, value: bool) -> bool:
 
 def auto_gc_enabled(settings: dict) -> bool:
     return _boolean("auto_gc", settings.get("auto_gc", True))
-
-
-def _wait_seconds(settings: dict, key: str, default: int) -> int:
-    value = settings.get(key, default)
-    if type(value) is not int or value < 0:
-        raise ValueError(f"{key} must be a non-negative integer.")
-    return min(value, MAX_SYNC_WAIT_SEC)
-
-
-def sync_wait_seconds(settings: dict) -> int:
-    return _wait_seconds(settings, "sync_wait_sec", DEFAULT_SYNC_WAIT_SEC)
-
-
-def dispatch_wait_seconds(settings: dict) -> int:
-    return _wait_seconds(settings, "dispatch_wait_sec", DEFAULT_DISPATCH_WAIT_SEC)
 
 
 def allow_write_default(settings: dict, harness: str) -> bool:

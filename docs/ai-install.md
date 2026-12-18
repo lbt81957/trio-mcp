@@ -36,29 +36,29 @@ Preview with `trio setup-mcp --target <host>`. Inspect the existing entry using 
 
 | Host | Expected registration |
 |---|---|
-| Antigravity | `mcpServers.trio` in `~/.gemini/config/mcp_config.json` with `timeoutSeconds` set to 360 |
+| Antigravity | `mcpServers.trio` in `~/.gemini/config/mcp_config.json` |
 | Claude Code | `claude mcp add -s user trio -- <trio_exe> mcp` |
-| Codex | `codex mcp add trio -- <trio_exe> mcp` with `tool_timeout_sec = 360` if absent |
+| Codex | `codex mcp add trio -- <trio_exe> mcp` |
 
-MCP launches return immediately by default. Existing nonzero `sync_wait_sec` and `dispatch_wait_sec` in the [configuration](../README.md#configuration) still opt into waiting. Worker timeouts are independent.
+Registration preserves the host’s own tool timeout. Worker timeouts are independent. MCP launches do not wait for workers or send elapsed-time progress. Git, file access and patch application can take time, and the host may show its own timer. Trio ignores legacy `sync_wait_sec` and `dispatch_wait_sec` settings.
 
 ## 4. Verify a request
 
 Choose an enabled peer whose client passed `trio doctor`. Prefer a different client from the host. Both the CLI peer argument and MCP `to` accept `claude`, `codex`, `gemini` and `agy-claude`. The older CLI `--to` option names a client directly (`claude`, `codex` or `agy`). Do not mix selectors. An existing `enabled = false` under `[roles.second_opinion]` disables `gemini`, and the same setting under `[roles.design]` disables `agy-claude`.
 
-For the CLI smoke test, substitute a peer name and a Git repository path. Use `--sync --json` so the command waits for the answer. Without `--sync`, `--json` reports launch details.
+For the CLI smoke test, substitute a peer name and a Git repository path. Keep the returned `conv_id` and use it to check the result later.
 
 ```bash
-trio ask <peer> "Reply with exactly TRIO_SMOKE_OK" --repo "<repo-path>" --sync --json
+trio ask <peer> "Reply with exactly TRIO_SMOKE_OK" --repo "<repo-path>"
 ```
 
-Expect exit code zero, `turn.ok == true` and `TRIO_SMOKE_OK` in `turn.response_text`. If the test fails, check the relevant `<repo>/.trio/logs/ask_*.stderr.log` and report the error.
+For either test, continue other work while the job runs. For completion notices, run `trio wait <id> --compact --repo "<repo-path>"` only in a notification-capable host background shell. Avoid polling and foreground sleeps. Check the CLI result with `trio result <id> --repo "<repo-path>"`. Expect `status="done"` and `TRIO_SMOKE_OK` in the summary. If the test fails, check the relevant `<repo>/.trio/logs/ask_*.stderr.log` and report the error.
 
 If MCP was registered, reload the host and verify that all five [MCP tools](../README.md#mcp-tools) are visible. Use the tools loaded in the host for this check.
 
 1. Call `trio_status(repo_path="<repo-path>")` to verify the repository and available settings.
 2. Call `trio_ask(to="<peer>", prompt="Reply with exactly TRIO_SMOKE_OK", repo_path="<repo-path>")`.
-3. If the job is running, keep its `conv_id`. A host with completion notifications can run `trio wait <id> --compact --repo "<repo-path>"` in a background shell. After completion, check `trio_status(conv_id="<id>", repo_path="<repo-path>")`.
+3. If the job is running, keep its `conv_id`. Later, read the current state once with `trio_status(conv_id="<id>", repo_path="<repo-path>")`.
 4. Confirm `status="done"` and `TRIO_SMOKE_OK` in the summary. Report missing tools or request failures separately from CLI results.
 
 Report the installed version, healthy clients, requested integrations, tests performed and any remaining issue.
@@ -77,7 +77,8 @@ Use `trio setup-skill` to locate installed Trio skills and remove only the copie
 | Symptom | Likely Cause | Fix |
 |---|---|---|
 | `trio: command not found` | `.venv/Scripts` (or `bin`) not in `PATH` | Use full path to `.venv/Scripts/trio.exe` or add it to `PATH` |
-| Host times out waiting for a worker | The host timeout is shorter than the wait | Reduce `sync_wait_sec` or `dispatch_wait_sec` for launches and `wait_sec` for status |
+| `trio_status` rejects `wait_sec` | An older client still sends the removed argument | Reload the host and omit the argument entirely, even if its value is zero |
+| `error_code="busy"` | Another operation holds a database or worktree lock | Check the ID or recent runs later. Avoid resubmitting automatically |
 | `agy` fails with auth / `NO_AUTH` | Antigravity IDE not signed in | Sign in via Antigravity IDE. `trio` already strips `ANTIGRAVITY_*` env vars in child processes |
 | `error_code: "permission_denied"` on Windows dispatch | Direct Claude/agy writes were explicitly disabled. Their native Windows CLIs have no OS write sandbox | Direct writes are allowed by default with a warning. Check `[dispatch]` and `[dispatch.<harness>]` in `roles.toml`. Set `allow_unsandboxed_write = false` to opt out. Use Codex or WSL2 when OS write isolation is required. |
 | Background worker stuck in `running` | Host rebooted or worker killed | Use `trio cancel ID` to stop a live worker. `trio status` shows dead PIDs as `status="failed"` with `orphaned` noted in `error` |

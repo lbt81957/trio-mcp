@@ -27,7 +27,7 @@ from trio_mcp import acceptance, cli, config, formatting, housekeeping, mcp_serv
 from trio_mcp.adapters import agy, claude, codex
 from trio_mcp.adapters.base import AdapterHealth, TurnResult
 from trio_mcp.adapters.process import CREATE_NO_WINDOW, ProcessResult, build_clean_env, resolve_cli_command, run_cli_subprocess
-from trio_mcp.config import auto_gc_enabled, load_settings, run_defaults, sync_wait_seconds
+from trio_mcp.config import auto_gc_enabled, load_settings, run_defaults
 from trio_mcp.mcp_server import mcp
 from trio_mcp.store import AcceptanceResult, ConversationRecord, TrioStore, utc_now_iso
 
@@ -132,7 +132,7 @@ def test_mode_defaults_merge_user_and_repo(store, isolated_home):
     user_config = isolated_home / ".trio-mcp" / "roles.toml"
     user_config.parent.mkdir()
     user_config.write_text(
-        'sync_wait_sec = 12\nauto_gc = false\n[ask.agy]\neffort = "high"\ntimeout_sec = 44\n', encoding="utf-8"
+        'auto_gc = false\n[ask.agy]\neffort = "high"\ntimeout_sec = 44\n', encoding="utf-8"
     )
     store.init_workspace()
     (store.trio_dir / "roles.toml").write_text(
@@ -143,24 +143,13 @@ def test_mode_defaults_merge_user_and_repo(store, isolated_home):
     preset = run_defaults(settings, "ask", "agy")
     assert (preset.model, preset.effort, preset.timeout_sec) == ("repo-model", "high", 55)
     assert run_defaults(settings, "dispatch", "codex").effort == "medium"
-    assert sync_wait_seconds(settings) == 12
     assert not auto_gc_enabled(settings)
     assert run_defaults(load_settings(isolated_home), "ask", "agy").timeout_sec == 44
     assert run_defaults(load_settings(isolated_home), "dispatch", "codex").effort is None
-    assert sync_wait_seconds({}) == 0
-    assert sync_wait_seconds({"sync_wait_sec": 240}) == 240
-    assert sync_wait_seconds({"sync_wait_sec": 900}) == 300
 
 
-def test_role_defaults_and_configured_waits(store):
+def test_role_defaults():
     assert config.SUPPORTED_HARNESSES == ("codex", "claude", "agy")
-    assert config.dispatch_wait_seconds({}) == 0
-    assert config.dispatch_wait_seconds({"dispatch_wait_sec": 1234}) == 300
-    for key, reader in (("dispatch_wait_sec", config.dispatch_wait_seconds), ("sync_wait_sec", sync_wait_seconds)):
-        assert reader({key: 0}) == 0
-        for value in (-1, False, 2.5):
-            with pytest.raises(ValueError, match=key):
-                reader({key: value})
     assert config.resolve_route({}, "design") == config.ResolvedRoute(
         "design", "agy", "ask", "claude-opus-5-5-high", None, 900,
     )
@@ -885,49 +874,25 @@ def test_background_review_persists_verdict(store, detached_worker):
         assert adapter.calls[0]["sandbox"] == "read-only"
 
 
-def test_status_waits_for_completion(store, detached_worker, monkeypatch):
+def test_mcp_reads_current_state_while_explicit_cli_wait_observes_completion(store, detached_worker, monkeypatch):
     repo_path = str(store.repo_root)
-    asked = mcp_call("trio_ask", task="technical", prompt="Read this", repo_path=repo_path)
-    assert asked["status"] == "running" and "wait_cmd" not in asked
-    conv_id = asked["conv_id"]
-    job = detached_worker[conv_id]
-    clock = 0
-    def sleep(seconds):
-        nonlocal clock
-        clock += seconds
-        assert worker.run_background_job(
-            store.repo_root, conv_id, job, adapter_override=FakeAdapter()
-        ) == 0
-
-    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: clock, sleep=sleep))
-    status = mcp_call("trio_status", conv_id=conv_id, repo_path=repo_path, wait_sec=2, full=True)
-    assert clock == 1
-    assert status["status"] == "done"
-    assert "log_tail" not in status
-    assert store.get_conversation(conv_id).timeout_sec == 1800
-
-
-@pytest.mark.parametrize("finishes", [False, True])
-def test_mcp_ask_waits_for_the_detached_worker(store, detached_worker, monkeypatch, finishes):
-    store.init_workspace()
-    (store.trio_dir / "roles.toml").write_text("sync_wait_sec = 1\n", encoding="utf-8")
-    clock = 0
+    asked = mcp_call("trio_ask", prompt="Read this", repo_path=repo_path)
+    cid = asked["conv_id"]
+    intervals = []
 
     def sleep(seconds):
-        nonlocal clock
-        clock += seconds
-        if finishes:
-            conv_id, job = next(iter(detached_worker.items()))
-            assert worker.run_background_job(store.repo_root, conv_id, job, FakeAdapter(response="Completed")) == 0
+        intervals.append(seconds)
+        assert worker.run_background_job(store.repo_root, cid, detached_worker[cid], FakeAdapter()) == 0
 
-    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: clock, sleep=sleep))
-    result = mcp_call("trio_ask", task="technical", prompt="Check", repo_path=str(store.repo_root))
-    if finishes:
-        assert 0 < clock < 1
-        assert result["status"] == "done" and result["summary"] == "Completed" and "wait_cmd" not in result
-    else:
-        assert clock == 1
-        assert result["status"] == "running" and "wait_cmd" not in result
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: sum(intervals), sleep=sleep))
+    assert mcp_call("trio_status", conv_id=cid, repo_path=repo_path) == asked
+    assert asked["status"] == "running" and not intervals
+    waited = CliRunner().invoke(cli.app, ["wait", cid, "--repo", repo_path, "--timeout", "2", "--interval", "1", "--compact"])
+    assert waited.exit_code == 0 and json.loads(waited.stdout)["summary"] == "Peer response"
+    assert intervals == [1]
+    status = mcp_call("trio_status", conv_id=cid, repo_path=repo_path, full=True)
+    assert status["status"] == "done" and "log_tail" not in status
+    assert store.get_conversation(cid).timeout_sec == 1800
 
 
 def test_status_lists_ten_without_failed_run_log_tails(store):
@@ -961,64 +926,15 @@ def test_running_status_live_log_tail_is_only_in_full_detail(store):
         assert all("log_tail" not in row for row in mcp_call("trio_status", **repo)["conversations"])
 
 
-@pytest.mark.parametrize("interval,finishes", [(1, False), (10, False), (1, True)])
-def test_wait_for_conversation_ticks_only_while_in_progress(store, monkeypatch, interval, finishes):
-    conv = save_running(store, "wrk_ticks")
-    clock = 0
-    ticks = []
-
-    def sleep(seconds):
-        nonlocal clock
-        clock += seconds
-        if finishes and clock >= 6:
-            conv.status = "done"
-            store.save_conversation(conv)
-
-    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: clock, sleep=sleep))
-    result = runner.wait_for_conversation(
-        store, conv.conv_id, 12, interval=interval,
-        on_tick=lambda current, elapsed: ticks.append((current.conv_id, current.status, elapsed)),
-    )
-    assert ticks == [(conv.conv_id, "running", elapsed) for elapsed in ([5] if finishes else [5, 10])]
-    assert result.status == ("done" if finishes else "running")
-    assert clock == (6 if finishes else 12)
-    ticks.clear()
-    runner.wait_for_conversation(store, conv.conv_id, 0, on_tick=lambda *args: ticks.append(args))
-    assert not ticks
-
-
-@pytest.mark.parametrize("case", ["no_ctx", "no_request", "no_meta", "no_token", "token", "zero", "dict", "failure"])
-def test_mcp_progress_tick_is_optional_and_safe(store, case, caplog):
-    conv = save_running(store, "wrk_progress")
-    calls = []
-
-    async def report(*args):
-        calls.append(args)
-        if case == "failure":
-            raise RuntimeError("Host disconnected")
-
-    ctx = SimpleNamespace(report_progress=report)
-    if case != "no_request":
-        meta = None if case == "no_meta" else SimpleNamespace(progressToken=None if case == "no_token" else 0)
-        if case == "dict":
-            meta = {"progress_token": "tick"}
-        ctx.request_context = SimpleNamespace(meta=meta)
-    if case == "no_ctx":
-        ctx = None
-    with patch.object(mcp_server.from_thread, "run", side_effect=lambda fn, *args: asyncio.run(fn(*args))):
-        mcp_server._progress_tick(ctx, 12)(conv, 5.123)
-    assert calls == ([(5.1, 12.0, "codex running")] if case in {"token", "zero", "dict", "failure"} else [])
-    assert not caplog.records
-
-
-@pytest.mark.parametrize("requested,expected", [(-1, 0), (2, 2), (110, 110), (300, 300), (600, 300), (999, 300)])
-def test_wait_for_conversation_bounds_elapsed_time(store, monkeypatch, requested, expected):
+@pytest.mark.parametrize("timeout,interval,expected", [
+    (0, 1, []), (2.5, 1, [1, 1, 0.5]), (12, 10, [10, 2]), (600, 300, [300, 300]),
+])
+def test_cli_wait_respects_timeout_and_poll_interval(store, monkeypatch, timeout, interval, expected):
     conv = save_running(store, "wrk_wait")
     intervals = []
     monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: sum(intervals), sleep=intervals.append))
-    status = mcp_call("trio_status", conv_id=conv.conv_id, repo_path=str(store.repo_root), wait_sec=requested)
-    assert status["status"] == "running"
-    assert intervals == [1] * expected
+    result = runner.wait_for_conversation(store, conv.conv_id, timeout, interval=interval)
+    assert result.status == "running" and intervals == expected
 
 
 @pytest.mark.parametrize("change", ["database", "pid_exit", "kernel_exit"])
@@ -1310,13 +1226,13 @@ def test_mcp_server_tool_schema_and_structured_errors(store, inline_worker):
         "trio_ask": {"task", "prompt", "targets", "to", "repo_path"},
         "trio_dispatch": {"prompt", "worktree", "accept_cmd", "design_doc", "to", "repo_path"},
         "trio_reply": {"conv_id", "message", "repo_path"},
-        "trio_status": {"conv_id", "wait_sec", "full", "response_only", "repo_path"},
+        "trio_status": {"conv_id", "full", "response_only", "repo_path"},
         "trio_apply": {"conv_id", "include_ignored", "repo_path"},
     }
     assert len(tools) == 5
     assert {t.name: set(t.input_schema["properties"]) for t in tools} == expected
     schemas = [{"name": t.name, "description": t.description, "inputSchema": t.input_schema} for t in tools]
-    assert sum(len(t.input_schema["properties"]) for t in tools) == 22
+    assert sum(len(t.input_schema["properties"]) for t in tools) == 21
     assert len(json.dumps(schemas)) < 3600
     assert all(t.input_schema["additionalProperties"] is False for t in tools)
     ask = next(t.input_schema for t in tools if t.name == "trio_ask")
@@ -1499,7 +1415,7 @@ def test_mcp_running_receipts_for_ask_dispatch_and_reply(store, detached_worker)
     row = next(row for row in listed if row["conv_id"] == conv.conv_id)
     assert row["summary"] == conv.last_summary[:200] and "wait_cmd" not in row
     full = mcp_call("trio_status", conv_id=conv.conv_id, full=True, **repo)
-    assert full["summary"].startswith("Still running") and full["cancel_cmd"] and "--compact" in full["wait_cmd"]
+    assert full["summary"].startswith("Still running") and full["cancel_cmd"] and "wait_cmd" not in full
 
 
 @asynccontextmanager
@@ -1516,44 +1432,80 @@ async def connected_mcp_client(list_roots_callback=None):
                 serving.cancel()
 
 
-@pytest.mark.parametrize("name", ["trio_ask", "trio_dispatch", "trio_reply", "trio_status"])
-@pytest.mark.parametrize("with_token", [False, True])
-def test_mcp_forwards_context_and_progress_without_changing_compact_results(store, monkeypatch, name, with_token):
-    conv = save_running(store, "wrk_notify")
-    notifications = []
-    monkeypatch.setattr(mcp_server, "sync_wait_seconds", lambda settings: 12)
-    monkeypatch.setattr(mcp_server, "dispatch_wait_seconds", lambda settings: 12)
-    for entry in ("ask_peer", "dispatch_peer", "reply_peer"):
-        monkeypatch.setattr(mcp_server, entry, lambda *args, **kwargs: relay.RelayOutcome(conversation=conv))
+@pytest.mark.parametrize("conv_id,seconds", [("conv_old", 300), ("conv_old", 0), (["conv_old"], 300)])
+def test_mcp_rejects_legacy_status_wait_before_lookup(store, conv_id, seconds):
+    save_running(store, "conv_old")
+    args = {"conv_id": conv_id, "repo_path": str(store.repo_root), "wait_sec": seconds}
+    events = []
 
-    def waiting(_store, conv_id, wait_sec, *, interval=1, on_tick, response_only=False):
-        assert conv_id == conv.conv_id and wait_sec == 12
-        on_tick(conv, 5.123)
-        return conv
+    async def progress(*args):
+        events.append(args)
 
-    monkeypatch.setattr(mcp_server, "wait_for_conversation", waiting)
-
-    async def progress(progress, total, message):
-        notifications.append((progress, total, message))
-
-    arguments = {"repo_path": str(store.repo_root)}
-    if name in {"trio_ask", "trio_dispatch"}:
-        arguments["prompt"] = "Check progress"
-        if name == "trio_ask":
-            arguments["task"] = "technical"
-    else:
-        arguments["conv_id"] = conv.conv_id
-        arguments["message" if name == "trio_reply" else "wait_sec"] = "Continue" if name == "trio_reply" else 12
-
-    async def call():
+    async def stale_client():
         async with connected_mcp_client() as client:
-            return await client.call_tool(name, arguments, progress_callback=progress if with_token else None)
+            return await client.call_tool("trio_status", args, progress_callback=progress)
 
-    response = asyncio.run(call())
-    assert not response.is_error
-    result = json.loads(response.content[0].text)
-    assert set(result) == {"repo", "conv_id", "status"}
-    assert notifications == ([(5.1, 12.0, "codex running")] if with_token else [])
+    with patch.object(mcp_server, "_get_store", side_effect=AssertionError("unexpected lookup")) as lookup:
+        with pytest.raises(ToolError, match="extra_forbidden"):
+            asyncio.run(mcp.call_tool("trio_status", args))
+        response = asyncio.run(stale_client())
+        assert response.is_error and "wait_sec" in response.content[0].text
+    lookup.assert_not_called()
+    assert not events
+
+
+@pytest.mark.parametrize("layer", ["default", "user", "repo"])
+def test_mcp_never_waits_or_reports_timed_progress(store, detached_worker, layer):
+    legacy = "sync_wait_sec = 240\ndispatch_wait_sec = 10\n"
+    if layer == "user":
+        user_roles(legacy)
+    elif layer == "repo":
+        store.init_workspace()
+        (store.trio_dir / "roles.toml").write_text(legacy, encoding="utf-8")
+    events = []
+
+    async def progress(*args):
+        events.append(args)
+
+    async def exercise(client):
+        async def call(name, **args):
+            response = await client.call_tool(name, {"repo_path": str(store.repo_root), **args}, progress_callback=progress)
+            assert not response.is_error, response
+            data = json.loads(response.content[0].text)
+            assert "wait_cmd" not in data
+            return data
+
+        starts = [
+            await call("trio_ask", prompt="Check"),
+            await call("trio_ask", task="review", targets=["tracked.txt"], prompt="Review"),
+            await call("trio_dispatch", prompt="Edit", worktree=False),
+        ]
+        ids = [start["conv_id"] for start in starts]
+        assert set(detached_worker) == set(ids)
+        for start in starts:
+            cid = start["conv_id"]
+            assert start["status"] == "running"
+            assert await call("trio_status", conv_id=cid) == start
+            assert worker.run_background_job(store.repo_root, cid, detached_worker[cid], FakeAdapter()) == 0
+            assert await call("trio_reply", conv_id=cid, message="Continue") == start
+        batch = await call("trio_status", conv_id=ids, full=True)
+        assert [row["conv_id"] for row in batch["results"]] == ids
+        assert all("wait_cmd" not in row and row["cancel_cmd"] for row in batch["results"])
+        answers = await call("trio_status", conv_id=ids, response_only=True)
+        assert answers["results"] == [{"conv_id": cid, "status": "running"} for cid in ids]
+        old = ids[0]
+        assert worker.run_background_job(store.repo_root, old, detached_worker[old], FakeAdapter(response="")) == 1
+        retry = await call("trio_reply", conv_id=old)
+        assert retry["status"] == "running" and retry["conv_id"] not in ids
+        assert store.get_conversation(retry["conv_id"]).retry_of == old
+
+    async def run():
+        async with connected_mcp_client() as client:
+            await exercise(client)
+
+    with patch.object(runner, "_wait_for_pid_or_sleep", side_effect=AssertionError("unexpected wait")):
+        asyncio.run(run())
+    assert not events
 
 
 @pytest.mark.parametrize("case", ["git", "directory", "missing", "file", "host", "explicit"])
@@ -1663,22 +1615,16 @@ def test_mcp_workspace_repo(store, tmp_path, monkeypatch, case):
 
 
 @pytest.mark.filterwarnings("ignore:The roots capability is deprecated:mcp.shared.exceptions.MCPDeprecationWarning")
-def test_mcp_explicit_waits_overlap(store, monkeypatch):
-    user_roles("sync_wait_sec = 50\n")
-    repo_path = str(store.repo_root)
+def test_mcp_independent_launches_overlap(store, monkeypatch):
     running = {name: save_running(store, name, os.getpid()) for name in ("one", "two")}
-    both_waiting = Barrier(2, timeout=5)
+    both_launching = Barrier(2, timeout=5)
 
-    def ask(_store, *, prompt, **_kwargs):
+    def ask(_store, *, prompt, background, **_kwargs):
+        assert background
+        both_launching.wait()
         return relay.RelayOutcome(conversation=running[prompt])
 
-    def slow_wait(_store, conv_id, wait_sec, *, interval, on_tick):
-        assert wait_sec == 50
-        both_waiting.wait()
-        return running[conv_id].model_copy(update={"status": "done", "last_response": "Finished"})
-
     monkeypatch.setattr(mcp_server, "ask_peer", ask)
-    monkeypatch.setattr(mcp_server, "wait_for_conversation", slow_wait)
 
     async def list_roots(_context):
         return ListRootsResult(roots=[Root(uri=store.repo_root.as_uri())])
@@ -1690,7 +1636,7 @@ def test_mcp_explicit_waits_overlap(store, monkeypatch):
     for name, response in zip(running, asyncio.run(call_both()), strict=True):
         assert not response.is_error
         result = json.loads(response.content[0].text)
-        assert result == {"conv_id": name, "status": "done", "summary": "Finished"}
+        assert result == {"conv_id": name, "status": "running"}
 
 
 @pytest.mark.parametrize("review,final,verdict", [
@@ -1916,27 +1862,6 @@ def test_response_only_reads_sqlite_without_response_file_prompt_or_diff(store, 
     assert mcp_call("trio_status", repo_path=str(store.repo_root), response_only=True)["error_code"] == "invalid_argument"
 
 
-def test_mcp_writes_and_replies_use_separate_wait_defaults(store, detached_worker, monkeypatch):
-    user_roles("sync_wait_sec = 31\ndispatch_wait_sec = 7\n")
-    monkeypatch.chdir(store.repo_root)
-    (store.repo_root / "tracked.txt").write_text("edited\n", encoding="utf-8")
-    waits = []
-
-    def wait_for_job(store, conv_id, wait_sec, **kwargs):
-        waits.append(wait_sec)
-        return store.get_conversation(conv_id)
-
-    monkeypatch.setattr(mcp_server, "wait_for_conversation", wait_for_job)
-    for name, args in (("trio_ask", {"task": "technical"}), ("trio_ask", {"task": "review", "targets": []}),
-                       ("trio_dispatch", {"worktree": False})):
-        start = mcp_call(name, prompt="Run", **args)
-        assert set(start) == {"conv_id", "status"}
-        cid = start["conv_id"]
-        assert worker.run_background_job(store.repo_root, cid, detached_worker[cid], FakeAdapter()) == 0
-        assert mcp_call("trio_reply", conv_id=cid, message="Again")["status"] == "running"
-    assert waits == [31, 31, 31, 31, 7, 7]
-
-
 def test_agent_cli_round_trip_keeps_work_in_background(store, detached_worker, monkeypatch):
     monkeypatch.chdir(store.repo_root)
     runner_cli = CliRunner()
@@ -1957,7 +1882,7 @@ def test_agent_cli_round_trip_keeps_work_in_background(store, detached_worker, m
         assert worker.run_background_job(store.repo_root, cid, detached_worker[cid], adapter) == 0
         return adapter.calls[0]
 
-    with patch.object(mcp_server, "wait_for_conversation", side_effect=AssertionError("unexpected wait")):
+    with patch.object(runner, "_wait_for_pid_or_sleep", side_effect=AssertionError("unexpected wait")):
         cid = submit("ask", "Check", "--file", "tracked.txt")
         wid = submit("dispatch", "codex", "Edit", "--snapshot", "working")
         assert store.get_conversation(wid).snapshot == "working"
@@ -1982,7 +1907,6 @@ def test_agent_cli_round_trip_keeps_work_in_background(store, detached_worker, m
         answers = invoke("result", rid, cid, "--response-only")
         assert answers == mcp_call("trio_status", conv_id=[rid, cid], response_only=True)
         assert [row["last_response"] for row in answers["results"]] == ["PASS\nFine", "New answer"]
-        assert mcp_call("trio_status", conv_id=[wid], wait_sec=1)["error_code"] == "invalid_argument"
         for invalid in ([], [""], " "):
             assert mcp_call("trio_status", conv_id=invalid)["error_code"] == "invalid_argument"
 
@@ -2070,27 +1994,6 @@ def test_agent_cli_role_retry_and_structured_errors(store, detached_worker, monk
     assert unknown.exit_code == 3 and json.loads(unknown.stdout)["error_code"] == "not_found"
 
 
-def test_mcp_default_launch_does_not_wait_even_with_progress_token(store, detached_worker):
-    events = []
-
-    async def progress(*args):
-        events.append(args)
-
-    async def call():
-        async with connected_mcp_client() as client:
-            repo = {"repo_path": str(store.repo_root)}
-            args = dict(repo, prompt="Check")
-            response = await client.call_tool("trio_ask", args, progress_callback=progress)
-            data = json.loads(response.content[0].text)
-            cid = data["conv_id"]
-            batch = await client.call_tool("trio_status", dict(repo, conv_id=[cid]), progress_callback=progress)
-            assert json.loads(batch.content[0].text)["results"] == [{"conv_id": cid, "status": "running"}]
-
-    with patch.object(mcp_server, "wait_for_conversation", side_effect=AssertionError("unexpected wait")):
-        asyncio.run(call())
-    assert not events and len(detached_worker) == 1
-
-
 def test_bundled_skill_install_preview_conflict_and_update(isolated_home, monkeypatch):
     monkeypatch.setenv("CODEX_HOME", str(isolated_home / "codex"))
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
@@ -2170,7 +2073,7 @@ def test_status_projects_orphan_without_writing_state_or_logs(store, monkeypatch
     monkeypatch.setattr(runner, "is_pid_alive", lambda pid: False)
 
     docs = {"repo_path": str(store.repo_root)}
-    detail = mcp_call("trio_status", conv_id=conv.conv_id, wait_sec=1, **docs)
+    detail = mcp_call("trio_status", conv_id=conv.conv_id, **docs)
     listing = mcp_call("trio_status", **docs)
     waited = CliRunner().invoke(cli.app, ["wait", conv.conv_id, "--repo", docs["repo_path"]])
     assert waited.exit_code == 1 and "orphaned" in waited.stdout
@@ -2246,17 +2149,13 @@ def test_cli_wait_polls_for_new_state(store, monkeypatch):
     assert intervals == [2, 2]
 
 
-def test_wait_command_uses_bare_arguments_for_simple_paths(tmp_path, monkeypatch):
-    root = Path(tmp_path.anchor) / "trio"
-    python = root / "python.exe"
-    repo = root / "project"
-    monkeypatch.setattr(formatting, "sys", SimpleNamespace(executable=str(python)))
-
-    command = formatting._cli_command(SimpleNamespace(repo_root=repo), "wait", "wrk_wait", "--compact")
-    assert command == f"{python.as_posix()} -P -m trio_mcp.cli wait wrk_wait --compact --repo {repo.as_posix()}"
+def cli_wait_command(repo, cid):
+    return formatting._command_str([
+        Path(sys.executable).as_posix(), "-P", "-m", "trio_mcp.cli", "wait", cid, "--compact", "--repo", repo.as_posix(),
+    ])
 
 
-def test_mcp_wait_command_runs_in_declared_shell_and_available_bash(store, tmp_path):
+def test_cli_wait_command_runs_in_declared_shell_and_available_bash(store, tmp_path):
     (tmp_path / "trio_mcp.py").write_text("raise AssertionError('imported from caller cwd')", encoding="utf-8")
     bash = shutil.which("bash")
     if os.name == "nt":
@@ -2269,19 +2168,19 @@ def test_mcp_wait_command_runs_in_declared_shell_and_available_bash(store, tmp_p
     conv.status = "done"
     store.save_conversation(conv)
     shells = [["powershell", "-NoProfile", "-Command"] if os.name == "nt" else ["sh", "-c"]]
-    assert status["command_shell"] == shells[0][0]
+    assert status["command_shell"] == shells[0][0] and "wait_cmd" not in status
     if bash and not subprocess.run([bash, "-c", ":"], capture_output=True, timeout=10, creationflags=CREATE_NO_WINDOW).returncode:
         shells.append([bash, "-c"])
     for shell in shells:
         completed = subprocess.run(
-            [*shell, status["wait_cmd"]], cwd=tmp_path, capture_output=True, text=True,
+            [*shell, cli_wait_command(store.repo_root, conv.conv_id)], cwd=tmp_path, capture_output=True, text=True,
             encoding="utf-8", timeout=20, creationflags=CREATE_NO_WINDOW,
         )
         assert completed.returncode == 0, completed.stderr
         assert json.loads(completed.stdout) == {"conv_id": conv.conv_id, "status": "done", "summary": ""}
 
 
-def test_mcp_background_dispatch_and_reply_return_runnable_wait_command(tmp_path, detached_worker):
+def test_cli_wait_can_collect_mcp_dispatch_and_reply(tmp_path, detached_worker):
     repo = tmp_path / "repo with spaces"
     repo.mkdir()
     git(repo, "init")
@@ -2295,8 +2194,8 @@ def test_mcp_background_dispatch_and_reply_return_runnable_wait_command(tmp_path
         assert "wait_cmd" not in launch
         detail = mcp_call("trio_status", **args, conv_id=conv_id, full=True)
         assert worker.run_background_job(repo, conv_id, detached_worker[conv_id], FakeAdapter()) == 0
-        wait_cmd = detail["wait_cmd"]
-        assert "--compact" in wait_cmd
+        assert "wait_cmd" not in detail and detail["cancel_cmd"]
+        wait_cmd = cli_wait_command(repo, conv_id)
         command = ["powershell", "-NoProfile", "-Command", wait_cmd] if os.name == "nt" else ["sh", "-c", wait_cmd]
         completed = subprocess.run(
             command, cwd=tmp_path,
@@ -2967,7 +2866,8 @@ def test_review_diff_bounds_combined_review_prompts(store, tmp_path, inline_work
             conv = store.get_conversation(result["conv_id"])
         else:
             conv = relay.review_diff(store, adapter_override=reviewer, **kwargs).conversation
-    assert len(conv.diff_excerpt) <= 64_000 and "[TRUNCATED diff" in conv.diff_excerpt
+    assert len(conv.diff_excerpt) <= 64_000
+    assert any(marker in conv.diff_excerpt for marker in ("[TRUNCATED diff", "[TRUNCATED repository files]"))
     assert len(reviewer.calls[0]["prompt"].encode("utf-8")) < 300_000
     assert "UNREAD END" not in reviewer.calls[0]["prompt"]
     if mode == "combined_workers":
@@ -3763,6 +3663,52 @@ def test_stream_logs_are_visible_before_process_exit(store):
     assert results[0].stderr == results[0].stderr_log.read_bytes().decode("utf-8")
 
 
+def test_status_reuses_a_single_probe_and_never_scans_failed_worktrees(store, monkeypatch):
+    conv = save_running(store, "wrk_failed")
+    conv.status, conv.diff_status = "failed", "clean"
+    conv.original_prompt = "Test"
+    conv.base_sha = "HEAD"
+    conv.worktree_path = conv.cwd
+    store.save_conversation(conv)
+    reads = []
+    original = TrioStore.get_conversation
+
+    def read(db, cid):
+        reads.append(cid)
+        return original(db, cid)
+
+    monkeypatch.setattr(TrioStore, "get_conversation", read)
+    with patch.object(workspace, "git_run", wraps=workspace.git_run) as git_calls:
+        ids = [conv.conv_id] * 10
+        rows = mcp_call("trio_status", conv_id=ids, repo_path=conv.cwd)["results"]
+    assert [r["conv_id"] for r in rows] == ids
+    assert all("retryable" not in r for r in rows)
+    assert reads == [conv.conv_id]
+    assert git_calls.call_count == 1
+    assert git_calls.call_args.args[1:] == ("rev-parse", "--show-toplevel")
+
+
+def test_root_timeout_never_launches_in_a_fallback_directory(store, detached_worker):
+    nested = store.repo_root / "nested"
+    nested.mkdir()
+    with patch.object(workspace.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 3)) as run:
+        result = mcp_call("trio_ask", prompt="Read", repo_path=str(nested))
+    assert "timed out" in result["error"] and not detached_worker
+    assert run.call_count == 1 and run.call_args.kwargs["timeout"] <= 3
+    assert not (nested / ".trio").exists()
+
+
+def test_failed_reply_cannot_publish_an_earlier_result(store, detached_worker, monkeypatch):
+    previous = relay.ask_peer(store, prompt="Initial", adapter_override=FakeAdapter(response="Old answer")).conversation
+    args = {"repo_path": str(store.repo_root), "conv_id": previous.conv_id}
+    assert mcp_call("trio_reply", **args, message="Recheck")["status"] == "running"
+    monkeypatch.setattr(runner, "is_pid_alive", lambda pid: False)
+    for flags in ({}, {"full": True}, {"response_only": True}):
+        result = mcp_call("trio_status", **args, **flags)
+        assert result["status"] == "failed" and "orphaned" in result["error"]
+        assert "Old answer" not in json.dumps(result) and "response_path" not in result
+
+
 def test_git_timeout_is_enforced(store):
     with patch.object(workspace.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 0.25)) as run:
         with pytest.raises(RuntimeError, match="Git status timed out after 0.25s"):
@@ -3930,7 +3876,9 @@ def test_setup_mcp_all_reports_partial_failure_and_continues(isolated_home, monk
     assert result.exit_code == 1 and "FAILED" in result.output
     assert "codex registered" in result.output and "antigravity registered" in result.output
     config = tomllib.loads((isolated_home / ".codex/config.toml").read_text(encoding="utf-8"))
-    assert config["mcp_servers"]["trio"]["tool_timeout_sec"] == 360
+    assert "tool_timeout_sec" not in config["mcp_servers"]["trio"]
+    agy_config = json.loads((isolated_home / ".gemini/config/mcp_config.json").read_text(encoding="utf-8"))
+    assert "timeoutSeconds" not in agy_config["mcpServers"]["trio"]
 
 
 def test_codex_registration_only_changes_stdio_values():
@@ -3949,7 +3897,7 @@ def test_codex_registration_only_changes_stdio_values():
 
 
 @pytest.mark.parametrize("timeout", [None, 415])
-def test_codex_new_registration_defaults_timeout_without_overriding_cli_value(isolated_home, monkeypatch, timeout):
+def test_codex_registration_preserves_host_timeout(isolated_home, monkeypatch, timeout):
     monkeypatch.setenv("CODEX_HOME", str(isolated_home))
     path = isolated_home / "config.toml"
     path.write_text('model = "custom"\n', encoding="utf-8")
@@ -3971,7 +3919,8 @@ def test_codex_new_registration_defaults_timeout_without_overriding_cli_value(is
     doc = tomllib.loads(path.read_text(encoding="utf-8"))
     assert doc["model"] == "custom"
     assert doc["mcp_servers"]["trio"] == {
-        "command": "trio", "args": ["mcp"], "tool_timeout_sec": timeout or 360, "env": {"KEEP": "yes"},
+        "command": "trio", "args": ["mcp"], "env": {"KEEP": "yes"},
+        **({"tool_timeout_sec": timeout} if timeout is not None else {}),
     }
 
 
@@ -4035,7 +3984,7 @@ def test_setup_mcp_preserves_custom_server_settings(isolated_home, monkeypatch, 
     if target == "codex":
         assert entry["tool_timeout_sec"] == 415 and "# keep comment" in text
     else:
-        assert entry["timeoutSeconds"] == (360 if target == "antigravity" else 42)
+        assert entry["timeoutSeconds"] == 42
 
 
 def test_agy_health_accepts_claude_only_and_reports_model_timeout():
