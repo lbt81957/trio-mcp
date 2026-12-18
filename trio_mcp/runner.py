@@ -16,11 +16,12 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
-from trio_mcp._subprocess import CREATE_NO_WINDOW
+from pydantic import BaseModel
+
 from trio_mcp.acceptance import ACCEPTANCE_FAILED
 from trio_mcp.adapters import AgyAdapter, ClaudeAdapter, CodexAdapter, TurnResult
 from trio_mcp.adapters.base import HOST_LIMIT, host_limit_error
-from trio_mcp.adapters.process import ORIGINAL_PYTHONPATH, SOURCE_ROOT
+from trio_mcp.adapters.process import CREATE_NO_WINDOW, ORIGINAL_PYTHONPATH, SOURCE_ROOT
 from trio_mcp.config import load_settings, run_defaults
 from trio_mcp.delivery import (
     IN_PLACE_WARNING, check_in_place_retry, dispatch_prompt, dispatch_file_fingerprints,
@@ -133,8 +134,6 @@ def execute_turn(
     conv: ConversationRecord,
     prompt: str,
     *,
-    run_id: str,
-    sandbox: str,
     mode: str,
     session_id: str | None = None,
     adapter_override: Any | None = None,
@@ -156,7 +155,6 @@ def execute_turn(
     if conv.design_doc is not None:
         if conv.mode != "dispatch" or conv.role != "design" or conv.worktree_path != str(cwd):
             raise ValueError("design_doc requires an isolated design worktree.")
-        sandbox = "read-only"
         prompt += f"\n\nReturn only the complete document for {conv.design_doc}. The host will save it. Do not edit files."
         if prepare_cwd := getattr(adapter, "prepare_cwd", None):
             adapter_cwd = prepare_cwd(cwd=cwd, logs_dir=store.logs_dir, conv_id=conv.conv_id)
@@ -181,12 +179,12 @@ def execute_turn(
         turn = adapter.run_turn(
             prompt=prompt,
             cwd=adapter_cwd,
-            sandbox=sandbox,
+            sandbox=sandbox_for(conv),
             session_id=session_id,
             model=conv.model,
             effort=conv.effort,
             logs_dir=store.logs_dir,
-            run_id=run_id,
+            run_id=conv.run_id,
             timeout_sec=timeout,
             **extra_env,
         )
@@ -291,7 +289,6 @@ def _launch_background_job(
     prompt: str,
     *,
     run_id: str,
-    sandbox: str,
     mode: str,
     session_id: str | None = None,
 ) -> ConversationRecord:
@@ -307,7 +304,7 @@ def _launch_background_job(
         "effort": conv.effort,
         "timeout_sec": conv.timeout_sec,
         "run_id": run_id,
-        "sandbox": sandbox,
+        "sandbox": sandbox_for(conv),
         "mode": mode,
         "session_id": session_id,
         "status": "queued",
@@ -677,10 +674,6 @@ def read_log_tail(store: TrioStore, conv: ConversationRecord, tail_lines: int) -
     return "\n".join("\n".join(tails).splitlines()[-tail_lines:])
 
 
-def _readable_log_line(line: str) -> str:
-    return _parse_log_line(line)[0]
-
-
 def _parse_log_line(line: str) -> tuple[str, bool]:
     try:
         event = json.loads(line)
@@ -730,18 +723,27 @@ def apply_review_result(conv: ConversationRecord, turn: TurnResult) -> None:
     conv.last_summary = f"{verdict}: {conv.last_summary[:260]}"
 
 
+class RelayOutcome(BaseModel):
+    conversation: ConversationRecord
+    turn: TurnResult | None = None
+    diff_stat: str = ""
+    diff_excerpt: str = ""
+    verdict: str | None = None
+
+
 def run_conversation(
     store: TrioStore,
     conv: ConversationRecord,
     prompt: str,
     *,
     background: bool,
-    run_id: str,
-    sandbox: str,
-    mode: str,
     session_id: str | None = None,
     adapter_override: Any | None = None,
-) -> tuple[ConversationRecord, TurnResult | None]:
+) -> RelayOutcome:
+    mode = "reply" if session_id else conv.mode
+    run_id = f"{mode}_{conv.conv_id}"
+    if session_id:
+        run_id += f"_t{conv.turn_count + 1}"
     if conv.mode == "dispatch":
         conv.acceptance = None
         conv.diff_status = "unknown"
@@ -750,30 +752,31 @@ def run_conversation(
             conv.warnings = [warning for warning in conv.warnings if warning != conv.error]
             conv.last_summary = conv.last_response[:300]
     if background:
-        conv = _launch_background_job(
-            store, conv, prompt, run_id=run_id, sandbox=sandbox, mode=mode, session_id=session_id,
-        )
-        return conv, None
-    conv.status = "running"
-    conv.pid = None
-    conv.run_id = run_id
-    conv.error = conv.error_code = None
-    _start_conversation(store, conv, mode, adapter_override)
-    if mode == "dispatch" and adapter_override is None:
-        start_auto_gc(store.repo_root)
-    try:
-        turn = execute_turn(
-            store, conv, prompt, run_id=run_id, sandbox=sandbox, mode=mode,
-            session_id=session_id, adapter_override=adapter_override,
-        )
-    except Exception as exc:
-        turn = TurnResult(adapter_name=conv.harness, ok=False, raw_error=str(exc))
-        apply_turn_result(conv, turn)
-        if conv.mode == "review":
-            conv.verdict = "UNKNOWN"
-    try:
-        store.write_response(conv)
-    except OSError:
-        logger.exception("Could not write response file for %s", conv.conv_id)
-    store.save_conversation(conv)
-    return conv, turn
+        conv = _launch_background_job(store, conv, prompt, run_id=run_id, mode=mode, session_id=session_id)
+        turn = None
+    else:
+        conv.status = "running"
+        conv.pid = None
+        conv.run_id = run_id
+        conv.error = conv.error_code = None
+        _start_conversation(store, conv, mode, adapter_override)
+        if mode == "dispatch" and adapter_override is None:
+            start_auto_gc(store.repo_root)
+        try:
+            turn = execute_turn(
+                store, conv, prompt, mode=mode,
+                session_id=session_id, adapter_override=adapter_override,
+            )
+        except Exception as exc:
+            turn = TurnResult(adapter_name=conv.harness, ok=False, raw_error=str(exc))
+            apply_turn_result(conv, turn)
+            if conv.mode == "review":
+                conv.verdict = "UNKNOWN"
+        try:
+            store.write_response(conv)
+        except OSError:
+            logger.exception("Could not write response file for %s", conv.conv_id)
+        store.save_conversation(conv)
+    return RelayOutcome(
+        conversation=conv, turn=turn, diff_stat=conv.diff_stat, diff_excerpt=conv.diff_excerpt, verdict=conv.verdict,
+    )

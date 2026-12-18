@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from trio_mcp._subprocess import CREATE_NO_WINDOW
+CREATE_NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
 STRIPPED_ENV_KEYS = {
     "CLAUDECODE",

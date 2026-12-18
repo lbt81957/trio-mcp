@@ -6,6 +6,8 @@ import re
 
 from pydantic import BaseModel, Field
 
+from trio_mcp.adapters.process import ProcessResult
+
 
 HOST_LIMIT = "host_limit"
 # Match short host notices and specific API errors. Generic mentions of rate limits are ordinary output.
@@ -48,6 +50,14 @@ def host_limit_error(
     return message[:800]
 
 
+def process_error(name: str, result: ProcessResult, timeout_sec: int, diagnostic: str = "") -> str | None:
+    if not result.returncode and not diagnostic:
+        return None
+    if result.timed_out:
+        return f"{name} timed out after {timeout_sec}s"
+    return diagnostic or f"{name} exited {result.returncode}: {(result.stderr or result.stdout)[:500]}"
+
+
 class AdapterHealth(BaseModel):
     name: str
     installed: bool
@@ -73,3 +83,18 @@ class TurnResult(BaseModel):
     denied_actions: list[str] = Field(default_factory=list)
     timed_out: bool = False
     usage: dict = Field(default_factory=dict)
+
+    @classmethod
+    def from_process(
+        cls, name: str, result: ProcessResult, *, model: str | None, session_id: str | None,
+        response_text: str, error: str | None, limit: str | None, usage: dict,
+        cli_log: str | None = None, denied_actions: list[str] | None = None,
+    ) -> TurnResult:
+        return cls(
+            adapter_name=name, ok=error is None, model=model, session_id=session_id,
+            response_text=response_text, raw_error=error, error_code=HOST_LIMIT if limit else None,
+            returncode=result.returncode, duration_sec=result.duration_sec, timed_out=result.timed_out,
+            stdout_log=str(result.stdout_log) if result.stdout_log else None,
+            stderr_log=str(result.stderr_log) if result.stderr_log else None,
+            cli_log=cli_log, denied_actions=denied_actions or [], usage=usage,
+        )

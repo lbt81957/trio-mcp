@@ -20,9 +20,8 @@ from rich.markup import escape
 from rich.table import Column, Table
 
 from trio_mcp import __version__
-from trio_mcp._subprocess import CREATE_NO_WINDOW
 from trio_mcp.adapters import AgyAdapter, ClaudeAdapter, CodexAdapter
-from trio_mcp.adapters.process import resolve_cli_command
+from trio_mcp.adapters.process import CREATE_NO_WINDOW, resolve_cli_command
 from trio_mcp.config import PEERS, load_settings, preference_text, role_profiles
 from trio_mcp.formatting import (
     TOOL_ERRORS, conversation_result, error_result, exception_result, read_results, status_record,
@@ -50,6 +49,13 @@ app = typer.Typer(
 )
 console = Console()
 
+_REPO = typer.Option(Path("."), "--repo", help="Git repository path.")
+_JSON = typer.Option(False, "--json", help="Print JSON output.")
+_EFFORT = typer.Option(None, "--effort", help="Reasoning effort override.")
+_MODEL = typer.Option(None, "--model", help="Optional model override.")
+_TIMEOUT = typer.Option(None, "--timeout", min=1, help="Worker timeout in seconds.")
+_TO = typer.Option(None, "--to", help="Select a CLI directly (codex, claude or agy).")
+
 
 def _resolve_trio_executable() -> str:
     found = shutil.which("trio")
@@ -69,8 +75,8 @@ def version() -> None:
 
 @app.command()
 def roles(
-    repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
-    json_out: bool = typer.Option(False, "--json", help="Print JSON output."),
+    repo: Path = _REPO,
+    json_out: bool = _JSON,
 ) -> None:
     """Show the configured route for each task."""
     active = role_profiles(load_settings(TrioStore(repo, read_only=True).repo_root))
@@ -91,8 +97,8 @@ def roles(
 
 @app.command()
 def doctor(
-    repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
-    json_out: bool = typer.Option(False, "--json", help="Print JSON output."),
+    repo: Path = _REPO,
+    json_out: bool = _JSON,
 ) -> None:
     """Check Git, the three official AI CLIs, and repository-local disk usage."""
     git_path = shutil.which("git")
@@ -159,14 +165,52 @@ def _task_command(fn):
     return app.command()(command)
 
 
-def _background_output(store: TrioStore, out: RelayOutcome, json_out: bool) -> None:
-    conv = out.conversation
+def _print_turn(command: str, out: RelayOutcome) -> None:
+    c, turn = out.conversation, out.turn
+    label = f"[bold]conv_id:[/bold] {c.conv_id}"
+    if command == "reply":
+        console.print(f"{label} (turn {c.turn_count}, harness={c.harness})")
+        if c.error_code == ACCEPTANCE_FAILED and c.error:
+            console.print(f"[yellow]{escape(c.error)}[/yellow]")
+    else:
+        label += f"  [bold]harness:[/bold] {c.harness}  "
+        if command == "dispatch":
+            console.print(f"{label}[bold]status:[/bold] {c.status}  [bold]worktree:[/bold] {escape(c.worktree_path or '-')}")
+            for warning in c.warnings:
+                console.print(f"[yellow]{escape(warning)}[/yellow]")
+        else:
+            console.print(f"{label}[bold]session:[/bold] {c.remote_session_id or '-'}")
+    if not turn or not turn.ok:
+        error = turn.raw_error if turn else c.error
+        console.print(f"[red]Error:[/red] {escape(error or 'unknown error')}")
+        raise typer.Exit(1)
+    console.print(escape(turn.response_text))
+    if command != "ask" and out.diff_stat:
+        console.print(f"\n[bold]Worktree diff stat:[/bold]\n{escape(out.diff_stat)}")
+
+
+def _task_output(command: str, store: TrioStore, out: RelayOutcome, bg: bool, json_out: bool) -> None:
+    c = out.conversation
     if json_out:
         typer.echo(out.model_dump_json(indent=2))
+    if bg:
+        if not json_out:
+            _emit(conversation_result(store, c))
+        ok = c.status in IN_PROGRESS or (c.status == "done" and not c.error_code)
+    elif command == "review":
+        # Only synchronous JSON treats a non-PASS verdict as a failing check.
+        if not json_out:
+            console.print(f"[bold]Verdict:[/bold] {out.verdict}  [bold]harness:[/bold] {c.harness}")
+            console.print(escape(c.last_response))
+        ok = not json_out or out.verdict == "PASS"
     else:
-        _emit(conversation_result(store, conv))
-    ok = conv.status in IN_PROGRESS or (conv.status == "done" and not conv.error_code)
-    raise typer.Exit(0 if ok else 1)
+        if not json_out:
+            _print_turn(command, out)
+        ok = c.status == "done" if command == "dispatch" else bool(out.turn and out.turn.ok)
+        if command != "ask" and c.error_code == ACCEPTANCE_FAILED:
+            ok = False
+    if not ok:
+        raise typer.Exit(1)
 
 
 @_task_command
@@ -211,63 +255,39 @@ def _peer_prompt(args: list[str], to: str | None, role: str | None = None) -> tu
 @_task_command
 def ask(
     args: list[str] = _PROMPT,
-    role: Optional[str] = typer.Option(None, "--role", help="Legacy role (technical, design or second_opinion)."),
+    role: Optional[str] = typer.Option(None, "--role", hidden=True),
     files: Optional[list[str]] = typer.Option(None, "--file", help="Repository file for context. Repeatable."),
-    to: Optional[str] = typer.Option(None, "--to", help="Select a CLI directly (codex, claude or agy)."),
-    repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
-    effort: Optional[str] = typer.Option(None, "--effort", help="Reasoning effort override."),
-    model: Optional[str] = typer.Option(None, "--model", help="Optional model override."),
-    timeout: Optional[int] = typer.Option(None, "--timeout", min=1, help="Worker timeout in seconds."),
+    to: Optional[str] = _TO,
+    repo: Path = _REPO,
+    effort: Optional[str] = _EFFORT,
+    model: Optional[str] = _MODEL,
+    timeout: Optional[int] = _TIMEOUT,
     bg: bool = _BG,
     sync: bool = _SYNC,
-    json_out: bool = typer.Option(False, "--json", help="Print JSON output."),
+    json_out: bool = _JSON,
 ) -> None:
     """Ask a read-only question."""
     bg = _background(bg, sync)
     peer, prompt = _peer_prompt(args, to, role)
     store = TrioStore(repo)
     out = ask_peer(
-        store,
-        peer=peer,
-        role=role,
-        targets=files,
-        background=bg,
-        prompt=prompt,
-        to=to,
-        effort=effort,
-        model=model,
-        timeout_sec=timeout,
+        store, prompt=prompt, peer=peer, role=role, targets=files, to=to,
+        effort=effort, model=model, timeout_sec=timeout, background=bg,
     )
-    if bg:
-        _background_output(store, out, json_out)
-    if json_out:
-        typer.echo(out.model_dump_json(indent=2))
-        raise typer.Exit(0 if (out.turn and out.turn.ok) else 1)
-
-    c = out.conversation
-    t = out.turn
-    console.print(
-        f"[bold]conv_id:[/bold] {c.conv_id}  [bold]harness:[/bold] {c.harness}  "
-        f"[bold]session:[/bold] {c.remote_session_id or '-'}"
-    )
-    if t and t.ok:
-        console.print(escape(t.response_text))
-    else:
-        console.print(f"[red]Error:[/red] {escape((t.raw_error if t else c.error) or 'unknown error')}")
-        raise typer.Exit(1)
+    _task_output("ask", store, out, bg, json_out)
 
 
 @_task_command
 def reply(
     conv_id: str = typer.Argument(..., help="Conversation or worker ID (conv_* / wrk_*)."),
     message: Optional[str] = typer.Argument(None, help="Follow-up prompt. Omit to retry."),
-    repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
-    effort: Optional[str] = typer.Option(None, "--effort", help="Reasoning effort override."),
-    model: Optional[str] = typer.Option(None, "--model", help="Optional model override."),
-    timeout: Optional[int] = typer.Option(None, "--timeout", min=1, help="Worker timeout in seconds."),
+    repo: Path = _REPO,
+    effort: Optional[str] = _EFFORT,
+    model: Optional[str] = _MODEL,
+    timeout: Optional[int] = _TIMEOUT,
     bg: bool = _BG,
     sync: bool = _SYNC,
-    json_out: bool = typer.Option(False, "--json", help="Print JSON output."),
+    json_out: bool = _JSON,
 ) -> None:
     """Continue a conversation or retry an eligible run."""
     bg = _background(bg, sync)
@@ -280,38 +300,18 @@ def reply(
         out = reply_peer(
             store, conv_id=conv_id, message=message, effort=effort, model=model, timeout_sec=timeout, background=bg,
         )
-    if bg:
-        _background_output(store, out, json_out)
-    c = out.conversation
-    t = out.turn
-    acceptance_failed = c.error_code == ACCEPTANCE_FAILED
-    if json_out:
-        typer.echo(out.model_dump_json(indent=2))
-        raise typer.Exit(0 if t and t.ok and not acceptance_failed else 1)
-
-    console.print(f"[bold]conv_id:[/bold] {c.conv_id} (turn {c.turn_count}, harness={c.harness})")
-    if acceptance_failed and c.error:
-        console.print(f"[yellow]{escape(c.error)}[/yellow]")
-    if t and t.ok:
-        console.print(escape(t.response_text))
-        if out.diff_stat:
-            console.print(f"\n[bold]Worktree diff stat:[/bold]\n{escape(out.diff_stat)}")
-    else:
-        console.print(f"[red]Error:[/red] {escape((t.raw_error if t else c.error) or 'unknown error')}")
-        raise typer.Exit(1)
-    if acceptance_failed:
-        raise typer.Exit(1)
+    _task_output("reply", store, out, bg, json_out)
 
 
 @_task_command
 def dispatch(
     args: list[str] = _PROMPT,
-    to: Optional[str] = typer.Option(None, "--to", help="Select a CLI directly (codex, claude or agy)."),
-    repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
+    to: Optional[str] = _TO,
+    repo: Path = _REPO,
     worktree: bool = typer.Option(True, "--worktree/--no-worktree", help="Isolate edits in a git worktree."),
-    effort: Optional[str] = typer.Option(None, "--effort", help="Reasoning effort override."),
-    model: Optional[str] = typer.Option(None, "--model", help="Optional model override."),
-    timeout: Optional[int] = typer.Option(None, "--timeout", min=1, help="Worker timeout in seconds."),
+    effort: Optional[str] = _EFFORT,
+    model: Optional[str] = _MODEL,
+    timeout: Optional[int] = _TIMEOUT,
     allow_unsandboxed_write: Optional[bool] = typer.Option(
         None, "--allow-unsandboxed-write/--no-allow-unsandboxed-write",
         help="Allow direct Windows writes for Claude and Antigravity (default with a warning).",
@@ -323,98 +323,50 @@ def dispatch(
     ),
     bg: bool = _BG,
     sync: bool = _SYNC,
-    json_out: bool = typer.Option(False, "--json", help="Print JSON output."),
+    json_out: bool = _JSON,
 ) -> None:
     """Dispatch coding/testing to an isolated git worktree."""
     bg = _background(bg, sync)
     peer, prompt = _peer_prompt(args, to)
     store = TrioStore(repo)
     out = dispatch_peer(
-        store,
-        peer=peer,
-        prompt=prompt,
-        to=to,
-        use_worktree=worktree,
-        effort=effort,
-        model=model,
-        timeout_sec=timeout,
-        background=bg,
-        allow_unsandboxed_write=allow_unsandboxed_write,
-        snapshot=snapshot,
-        accept_cmd=accept_cmd,
-        extra_read_dirs=extra_read_dir or None,
+        store, prompt=prompt, peer=peer, to=to, use_worktree=worktree, snapshot=snapshot,
+        effort=effort, model=model, timeout_sec=timeout, background=bg, accept_cmd=accept_cmd,
+        allow_unsandboxed_write=allow_unsandboxed_write, extra_read_dirs=extra_read_dir or None,
     )
-    if bg:
-        _background_output(store, out, json_out)
-    c = out.conversation
-    ok = c.status == "done" and c.error_code != ACCEPTANCE_FAILED
-    if json_out:
-        typer.echo(out.model_dump_json(indent=2))
-        raise typer.Exit(0 if ok else 1)
-
-    console.print(
-        f"[bold]conv_id:[/bold] {c.conv_id}  [bold]harness:[/bold] {c.harness}  "
-        f"[bold]status:[/bold] {c.status}  [bold]worktree:[/bold] {escape(c.worktree_path or '-')}"
-    )
-    for warning in c.warnings:
-        console.print(f"[yellow]{escape(warning)}[/yellow]")
-    t = out.turn
-    if t and t.ok:
-        console.print(escape(t.response_text))
-        if out.diff_stat:
-            console.print(f"\n[bold]Worktree diff stat:[/bold]\n{escape(out.diff_stat)}")
-    else:
-        console.print(f"[red]Error:[/red] {escape((t.raw_error if t else c.error) or 'unknown error')}")
-        raise typer.Exit(1)
-    if not ok:
-        raise typer.Exit(1)
+    _task_output("dispatch", store, out, bg, json_out)
 
 
 @_task_command
 def review(
     peer: Optional[str] = typer.Argument(None, metavar="PEER", help=_PEER_HELP),
-    repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
+    repo: Path = _REPO,
     target: Optional[str] = typer.Option(None, "--target", help="Optional worker conv_id whose worktree diff to review."),
     focus: Optional[str] = typer.Option(None, "--focus", help="Optional review focus."),
-    to: Optional[str] = typer.Option(None, "--to", help="Select a CLI directly (codex, claude or agy)."),
+    to: Optional[str] = _TO,
     effort: Optional[str] = typer.Option(None, "--effort", help="Effort override."),
-    timeout: Optional[int] = typer.Option(None, "--timeout", min=1, help="Worker timeout in seconds."),
+    timeout: Optional[int] = _TIMEOUT,
     files: Optional[list[str]] = typer.Option(None, "--file", help="Explicit path to review. Repeat to add paths."),
     baseline_dir: Optional[Path] = typer.Option(None, "--baseline-dir", help="Directory containing earlier copies."),
     bg: bool = _BG,
     sync: bool = _SYNC,
-    json_out: bool = typer.Option(False, "--json", help="Print JSON output."),
+    json_out: bool = _JSON,
 ) -> None:
     """Run zero-context independent code review on current repo or worker diff."""
     bg = _background(bg, sync)
     peer = _peer(peer, to)
     store = TrioStore(repo)
     out = review_diff(
-        store,
-        peer=peer,
-        to=to,
-        target_conv_id=target,
-        focus=focus,
-        effort=effort,
-        timeout_sec=timeout,
-        files=files or None,
-        baseline_dir=baseline_dir,
-        background=bg,
+        store, peer=peer, to=to, target_conv_id=target, focus=focus, effort=effort, timeout_sec=timeout,
+        files=files or None, baseline_dir=baseline_dir, background=bg,
     )
-    if bg:
-        _background_output(store, out, json_out)
-    if json_out:
-        typer.echo(out.model_dump_json(indent=2))
-        raise typer.Exit(0 if (out.verdict == "PASS") else 1)
-
-    console.print(f"[bold]Verdict:[/bold] {out.verdict}  [bold]harness:[/bold] {out.conversation.harness}")
-    console.print(escape(out.conversation.last_response))
+    _task_output("review", store, out, bg, json_out)
 
 
 @_task_command
 def result(
     ids: list[str] = typer.Argument(..., help="One or more conversation IDs, in output order."),
-    repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
+    repo: Path = _REPO,
     response_only: bool = typer.Option(False, "--response-only", help="Return unabridged answers without diagnostics."),
 ) -> None:
     """Read compact JSON now. Running jobs are reported without waiting."""
@@ -429,7 +381,7 @@ def result(
 @_task_command
 def status(
     conv_id: Optional[str] = typer.Argument(None, help="Optional conv_id/wrk_id to inspect in full."),
-    repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
+    repo: Path = _REPO,
     json_out: bool = typer.Option(False, "--json", help="List recent jobs as compact JSON."),
     limit: int = typer.Option(15, "--limit", help="Max rows when listing."),
 ) -> None:
@@ -467,7 +419,7 @@ def status(
 @app.command()
 def wait(
     conv_id: str = typer.Argument(..., help="Conversation or worker ID to wait for."),
-    repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
+    repo: Path = _REPO,
     timeout: float = typer.Option(3600, "--timeout", min=0, help="Maximum seconds to wait."),
     interval: float = typer.Option(3, "--interval", help="Seconds between status checks."),
     json_out: bool = typer.Option(False, "--json", help="Print the full status as JSON."),
@@ -490,7 +442,7 @@ def wait(
         if json_out:
             typer.echo(json.dumps({"ok": False, "error_code": code, "error": error}, indent=2))
         elif compact:
-            typer.echo(json.dumps(error_result(code, error, conv_id), ensure_ascii=False, separators=(",", ":")))
+            _emit(error_result(code, error, conv_id))
         else:
             typer.echo(error, err=True)
         raise typer.Exit(3 if missing else 1) from exc
@@ -499,7 +451,7 @@ def wait(
     if json_out:
         typer.echo(json.dumps({**status_record(store, conv), "response_path": response_path}, ensure_ascii=False, indent=2))
     elif compact:
-        typer.echo(json.dumps(conversation_result(store, conv), ensure_ascii=False, separators=(",", ":")))
+        _emit(conversation_result(store, conv))
     else:
         acceptance_exit = conv.acceptance.exit_code if conv.acceptance else "-"
         summary = "\n".join(conv.last_summary.splitlines()[:15])
@@ -520,7 +472,7 @@ def wait(
 @app.command()
 def cancel(
     conv_id: str = typer.Argument(..., help="Conversation or worker ID to cancel."),
-    repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
+    repo: Path = _REPO,
     json_out: bool = typer.Option(False, "--json", help="Print the full status as JSON."),
 ) -> None:
     """Stop a running worker and mark its conversation as cancelled."""
@@ -542,7 +494,7 @@ def cancel(
 @app.command()
 def diff(
     conv_id: str = typer.Argument(..., help="Worker conv_id (wrk_*)."),
-    repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
+    repo: Path = _REPO,
 ) -> None:
     """Show current git diff inside a worker's isolated worktree."""
     store = TrioStore(repo)
@@ -556,7 +508,7 @@ def diff(
 @app.command()
 def apply(
     conv_id: str = typer.Argument(..., help="Worker conv_id (wrk_*)."),
-    repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
+    repo: Path = _REPO,
     include_ignored: Optional[list[str]] = typer.Option(None, "--include-ignored", help="Copy ignored files matching this repo-relative glob. Repeatable."),
     overwrite_ignored: bool = typer.Option(False, "--overwrite-ignored", help="Replace differing ignored outputs at the destination."),
 ) -> None:
@@ -576,7 +528,7 @@ def apply(
 @app.command()
 def cleanup(
     conv_id: str = typer.Argument(..., help="Worker conv_id (wrk_*) to clean up."),
-    repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
+    repo: Path = _REPO,
     keep_branch: bool = typer.Option(False, "--keep-branch", help="Keep the trio/<conv_id> git branch."),
     force: bool = typer.Option(False, "--force", help="Remove the worktree even if it has local changes or commits."),
 ) -> None:
@@ -590,12 +542,12 @@ def cleanup(
 
 @app.command()
 def gc(
-    repo: Path = typer.Option(Path("."), "--repo", help="Git repository path."),
+    repo: Path = _REPO,
     older_than_days: int = typer.Option(7, "--older-than-days", min=0, help="Age threshold for terminal conversations."),
     apply_changes: bool = typer.Option(False, "--apply", help="Delete eligible items."),
     include_unapplied: bool = typer.Option(False, "--include-unapplied", help="Include old worktrees with unapplied changes."),
     prune_db: bool = typer.Option(False, "--prune-db", help="Drop expired conversation rows with no remaining artifacts."),
-    json_out: bool = typer.Option(False, "--json", help="Print JSON output."),
+    json_out: bool = _JSON,
 ) -> None:
     """Preview or reclaim expired worktrees and other trio state."""
     try:

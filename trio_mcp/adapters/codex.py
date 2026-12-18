@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from trio_mcp.adapters.base import HOST_LIMIT, AdapterHealth, TurnResult, host_limit_error
+from trio_mcp.adapters.base import AdapterHealth, TurnResult, host_limit_error, process_error
 from trio_mcp.adapters.process import resolve_cli_command, run_cli_subprocess
 
 
@@ -141,35 +141,10 @@ class CodexAdapter:
             stderr=res.stderr, returncode=res.returncode, diagnostic=diagnostic,
             response_fallback=res.stdout if not messages else "",
         )
-        if res.returncode != 0 or limit or diagnostic:
-            return TurnResult(
-                adapter_name=self.name,
-                ok=False,
-                model=effective_model,
-                session_id=effective_sid,
-                response_text="\n\n".join(messages).strip(),
-                returncode=res.returncode,
-                error_code=HOST_LIMIT if limit else None,
-                raw_error=limit or (
-                    f"codex timed out after {timeout_sec}s" if res.timed_out
-                    else diagnostic or f"codex exited {res.returncode}: {(res.stderr or res.stdout)[:500]}"
-                ),
-                duration_sec=res.duration_sec,
-                stdout_log=str(res.stdout_log) if res.stdout_log else None,
-                stderr_log=str(res.stderr_log) if res.stderr_log else None,
-                usage=usage,
-                timed_out=res.timed_out,
-            )
-
-        return TurnResult(
-            adapter_name=self.name,
-            ok=True,
-            model=effective_model,
-            session_id=effective_sid,
-            response_text=messages[-1] if messages else "",
-            returncode=res.returncode,
-            duration_sec=res.duration_sec,
-            stdout_log=str(res.stdout_log) if res.stdout_log else None,
-            stderr_log=str(res.stderr_log) if res.stderr_log else None,
-            usage=usage,
+        error = limit or process_error(self.name, res, timeout_sec, diagnostic)
+        # Preserve partial messages on failure, but only the final answer on success.
+        response_text = "\n\n".join(messages).strip() if error else (messages[-1] if messages else "")
+        return TurnResult.from_process(
+            self.name, res, model=effective_model, session_id=effective_sid,
+            response_text=response_text, error=error, limit=limit, usage=usage,
         )

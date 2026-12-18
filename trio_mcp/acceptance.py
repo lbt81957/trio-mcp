@@ -14,8 +14,7 @@ from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
 
-from trio_mcp._subprocess import CREATE_NO_WINDOW
-from trio_mcp.adapters.process import build_clean_env
+from trio_mcp.adapters.process import CREATE_NO_WINDOW, build_clean_env
 from trio_mcp.store import AcceptanceResult
 
 

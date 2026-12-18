@@ -24,10 +24,9 @@ from mcp.types import METHOD_NOT_FOUND, ErrorData, ListRootsResult, Root
 from typer.testing import CliRunner
 
 from trio_mcp import acceptance, cli, config, formatting, housekeeping, mcp_server, delivery, relay, review, runner, store as store_module, worker, workspace
-from trio_mcp._subprocess import CREATE_NO_WINDOW
 from trio_mcp.adapters import agy, claude, codex
 from trio_mcp.adapters.base import AdapterHealth, TurnResult
-from trio_mcp.adapters.process import ProcessResult, build_clean_env, resolve_cli_command, run_cli_subprocess
+from trio_mcp.adapters.process import CREATE_NO_WINDOW, ProcessResult, build_clean_env, resolve_cli_command, run_cli_subprocess
 from trio_mcp.config import auto_gc_enabled, load_settings, run_defaults, sync_wait_seconds
 from trio_mcp.mcp_server import mcp
 from trio_mcp.store import AcceptanceResult, ConversationRecord, TrioStore, utc_now_iso
@@ -2250,16 +2249,15 @@ def test_cli_wait_polls_for_new_state(store, monkeypatch):
 def test_wait_command_uses_bare_arguments_for_simple_paths(tmp_path, monkeypatch):
     root = Path(tmp_path.anchor) / "trio"
     python = root / "python.exe"
-    launcher = root / "trio_wait.py"
     repo = root / "project"
-    monkeypatch.setattr(formatting, "__file__", str(root / "trio_mcp" / "formatting.py"))
     monkeypatch.setattr(formatting, "sys", SimpleNamespace(executable=str(python)))
 
-    command = formatting._wait_command(SimpleNamespace(repo_root=repo), "wrk_wait")
-    assert command == f"{python.as_posix()} {launcher.as_posix()} --compact wrk_wait --repo {repo.as_posix()}"
+    command = formatting._cli_command(SimpleNamespace(repo_root=repo), "wait", "wrk_wait", "--compact")
+    assert command == f"{python.as_posix()} -P -m trio_mcp.cli wait wrk_wait --compact --repo {repo.as_posix()}"
 
 
 def test_mcp_wait_command_runs_in_declared_shell_and_available_bash(store, tmp_path):
+    (tmp_path / "trio_mcp.py").write_text("raise AssertionError('imported from caller cwd')", encoding="utf-8")
     bash = shutil.which("bash")
     if os.name == "nt":
         git_exec_path = Path(git(tmp_path, "--exec-path").stdout.strip())
@@ -4396,10 +4394,8 @@ def test_legacy_fields_are_readable_but_blocks_sessions_cannot_execute(store, lo
 
 
 def test_default_effort_and_cli_roles_use_native_defaults(store):
-    from trio_mcp.config import MODES, SUPPORTED_HARNESSES
-
-    for harness in SUPPORTED_HARNESSES:
-        for mode in MODES:
+    for harness in config.SUPPORTED_HARNESSES:
+        for mode in set(config.ROLE_MODES.values()):
             assert run_defaults({}, mode, harness).effort is None
         adapter = FakeAdapter(harness)
         conv = relay.ask_peer(store, prompt="Read", to=harness, adapter_override=adapter).conversation
@@ -4626,7 +4622,7 @@ def test_apply_cue_only_for_finished_unapplied_changed_worktree(store, state):
     ({"type": "message_delta"}, ""), ({"type": "rate_limit_event"}, ""),
 ])
 def test_live_log_event_text(event, expected):
-    assert runner._readable_log_line(json.dumps(event)) == expected
+    assert runner._parse_log_line(json.dumps(event))[0] == expected
 
 
 def test_log_tail_filters_noise_before_selecting_lines_and_full_success_omits_it(store):

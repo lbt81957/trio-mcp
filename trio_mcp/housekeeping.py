@@ -14,8 +14,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Thread
 
-from trio_mcp._subprocess import CREATE_NO_WINDOW
-from trio_mcp.adapters.process import SOURCE_ROOT, terminate_process_group
+from trio_mcp.adapters.process import CREATE_NO_WINDOW, SOURCE_ROOT, terminate_process_group
 from trio_mcp.config import auto_gc_enabled, load_settings
 from trio_mcp.delivery import comparison_base, cleanup_worktree, worktree_unapplied_changes
 from trio_mcp.store import IN_PROGRESS, ConversationRecord, TrioStore

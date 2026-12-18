@@ -25,9 +25,6 @@ dev = [
 [project.scripts]
 trio = "trio_mcp.cli:app"
 
-[tool.setuptools]
-py-modules = ["trio_wait"]
-
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["trio_mcp*"]

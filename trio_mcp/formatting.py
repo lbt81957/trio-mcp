@@ -28,18 +28,10 @@ def _command_str(args: list[str]) -> str:
     return ("& " if quoted[0] != args[0] else "") + " ".join(quoted)
 
 
-def _conversation_command(store: TrioStore, conv_id: str, *, cancel: bool = False) -> str:
-    launcher = Path(__file__).resolve().parents[1] / "trio_wait.py"
-    args = [Path(sys.executable).as_posix(), launcher.as_posix()]
-    return _command_str([*args, "--cancel" if cancel else "--compact", conv_id, "--repo", store.repo_root.as_posix()])
-
-
-def _wait_command(store: TrioStore, conv_id: str) -> str:
-    return _conversation_command(store, conv_id)
-
-
-def _cancel_command(store: TrioStore, conv_id: str) -> str:
-    return _conversation_command(store, conv_id, cancel=True)
+def _cli_command(store: TrioStore, *args: str) -> str:
+    # Use the server's interpreter without importing a package from the caller's working directory.
+    return _command_str([Path(sys.executable).as_posix(), "-P", "-m", "trio_mcp.cli",
+                         *args, "--repo", store.repo_root.as_posix()])
 
 
 def add_changed_paths(data: dict, paths: list[str], total: int) -> None:
@@ -139,8 +131,11 @@ def conversation_result(
             if conv.warnings:
                 data["warnings"] = compact_warnings(conv.warnings)
             return data
-        data.update(wait_cmd=_wait_command(store, conv.conv_id), command_shell="powershell" if os.name == "nt" else "sh")
-        data["cancel_cmd"] = _cancel_command(store, conv.conv_id)
+        data.update(
+            wait_cmd=_cli_command(store, "wait", conv.conv_id, "--compact"),
+            cancel_cmd=_cli_command(store, "cancel", conv.conv_id),
+            command_shell="powershell" if os.name == "nt" else "sh",
+        )
         summary = f"Still running ({conv.harness})."
         if conv.status == "queued" and conv.snapshot and not conv.worktree_path:
             summary = f"Preparing worktree and {conv.snapshot} snapshot. {summary}"

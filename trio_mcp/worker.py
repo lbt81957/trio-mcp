@@ -12,10 +12,7 @@ from pathlib import Path
 from trio_mcp.adapters.process import ORIGINAL_PYTHONPATH
 from trio_mcp.housekeeping import start_auto_gc
 from trio_mcp.delivery import needs_worktree_prep, prepare_dispatch_worktree, remove_preparing_worktree
-from trio_mcp.runner import (
-    execute_turn, sandbox_for,
-    remove_worker_temp, finish_background_job, write_job_file,
-)
+from trio_mcp.runner import execute_turn, finish_background_job, remove_worker_temp, write_job_file
 from trio_mcp.store import IN_PROGRESS, TrioStore, reject_legacy_blocks, utc_now_iso
 
 
@@ -85,8 +82,6 @@ def run_background_job(repo_root: Path, conv_id: str, job_file: Path, adapter_ov
         execute_turn(
             store, conv,
             prompt=payload["prompt"],
-            run_id=conv.run_id,
-            sandbox=sandbox_for(conv),
             mode=mode,
             session_id=payload.get("session_id"),
             adapter_override=adapter_override,

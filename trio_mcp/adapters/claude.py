@@ -8,7 +8,7 @@ from contextlib import ExitStack
 from glob import escape
 from pathlib import Path
 
-from trio_mcp.adapters.base import HOST_LIMIT, AdapterHealth, TurnResult, host_limit_error
+from trio_mcp.adapters.base import AdapterHealth, TurnResult, host_limit_error, process_error
 from trio_mcp.adapters.process import resolve_cli_command, run_cli_subprocess
 
 
@@ -157,52 +157,20 @@ class ClaudeAdapter:
             stderr=res.stderr, returncode=res.returncode, diagnostic=str(outer.get("errors") or ""),
             response_fallback=messages[-1] if messages else res.stdout,
         )
-        if res.returncode != 0 or limit:
-            return TurnResult(
-                adapter_name=self.name,
-                ok=False,
-                model=model,
-                session_id=parsed_sid or session_id,
-                response_text=result_text or "\n\n".join(messages).strip(),
-                returncode=res.returncode,
-                error_code=HOST_LIMIT if limit else None,
-                raw_error=limit or (
-                    f"claude timed out after {timeout_sec}s" if res.timed_out
-                    else f"claude exited {res.returncode}: {(res.stderr or res.stdout)[:500]}"
-                ),
-                duration_sec=res.duration_sec,
-                stdout_log=str(res.stdout_log) if res.stdout_log else None,
-                stderr_log=str(res.stderr_log) if res.stderr_log else None,
-                timed_out=res.timed_out,
-            )
+        error = limit or process_error(self.name, res, timeout_sec)
+        usage = {}
+        if error:
+            result_text = result_text or "\n\n".join(messages).strip()
+        elif not outer:
+            result_text = "\n\n".join(messages).strip()
+            error = "Failed to parse claude JSON output: no result event"
+        else:
+            usage = outer.get("modelUsage") or {}
+            model = next(iter(usage.keys()), None) or model
+            if outer.get("is_error"):
+                error = result_text[:500]
 
-        if not outer:
-            return TurnResult(
-                adapter_name=self.name,
-                ok=False,
-                model=model,
-                session_id=parsed_sid or session_id,
-                response_text="\n\n".join(messages).strip(),
-                raw_error="Failed to parse claude JSON output: no result event",
-                returncode=res.returncode,
-                duration_sec=res.duration_sec,
-                stdout_log=str(res.stdout_log) if res.stdout_log else None,
-                stderr_log=str(res.stderr_log) if res.stderr_log else None,
-            )
-
-        model_usage = outer.get("modelUsage") or {}
-        observed_model = next(iter(model_usage.keys()), None) or model
-        is_error = bool(outer.get("is_error"))
-        return TurnResult(
-            adapter_name=self.name,
-            ok=not is_error,
-            model=observed_model,
-            session_id=parsed_sid or session_id,
-            response_text=result_text,
-            raw_error=(result_text[:500] if is_error else None),
-            returncode=res.returncode,
-            duration_sec=res.duration_sec,
-            stdout_log=str(res.stdout_log) if res.stdout_log else None,
-            stderr_log=str(res.stderr_log) if res.stderr_log else None,
-            usage=model_usage,
+        return TurnResult.from_process(
+            self.name, res, model=model, session_id=parsed_sid or session_id,
+            response_text=result_text, error=error, limit=limit, usage=usage,
         )

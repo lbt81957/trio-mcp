@@ -18,7 +18,7 @@ from fnmatch import fnmatchcase
 from io import BytesIO
 from pathlib import Path, PureWindowsPath
 
-from trio_mcp._subprocess import CREATE_NO_WINDOW
+from trio_mcp.adapters.process import CREATE_NO_WINDOW
 
 
 logger = logging.getLogger(__name__)

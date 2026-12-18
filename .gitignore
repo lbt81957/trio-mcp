@@ -1,5 +1,6 @@
 .venv/
 .trio/
+.serena/
 __pycache__/
 *.py[cod]
 *.egg-info/

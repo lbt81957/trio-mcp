@@ -13,7 +13,6 @@ SUPPORTED_HARNESSES = ("codex", "claude", "agy")
 Harness = Literal["codex", "claude", "agy"]
 Peer = Literal["claude", "codex", "gemini", "agy-claude"]
 PEERS = get_args(Peer)
-MODES = ("ask", "review", "dispatch")
 DEFAULT_SYNC_WAIT_SEC = 0
 DEFAULT_DISPATCH_WAIT_SEC = 0
 MAX_SYNC_WAIT_SEC = 300

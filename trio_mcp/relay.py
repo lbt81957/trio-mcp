@@ -7,10 +7,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel
-
 from trio_mcp.acceptance import ACCEPTANCE_FAILED as ACCEPTANCE_FAILED, acceptance_args
-from trio_mcp.adapters import TurnResult
 from trio_mcp.config import (
     Peer, allow_write_default, load_settings, resolve_route, run_defaults, setting_section, validate_peer_model,
 )
@@ -21,39 +18,10 @@ from trio_mcp.delivery import (
 )
 from trio_mcp.review import prepare_review
 from trio_mcp.runner import (
-    job_stem, sandbox_for, is_pid_alive, refresh_worker_status, run_conversation,
+    RelayOutcome, is_pid_alive, job_stem, refresh_worker_status, run_conversation, sandbox_for,
 )
 from trio_mcp.store import IN_PROGRESS, ConversationRecord, TrioStore, reject_legacy_blocks, utc_now_iso
 from trio_mcp.workspace import forbidden_write_paths, git_root, review_files
-
-
-class RelayOutcome(BaseModel):
-    conversation: ConversationRecord
-    turn: TurnResult | None = None
-    diff_stat: str = ""
-    diff_excerpt: str = ""
-    verdict: str | None = None
-
-
-def _run_conversation(
-    store: TrioStore,
-    conv: ConversationRecord,
-    prompt: str,
-    *,
-    background: bool,
-    run_id: str,
-    sandbox: str,
-    mode: str,
-    session_id: str | None = None,
-    adapter_override: Any | None = None,
-) -> RelayOutcome:
-    conv, turn = run_conversation(
-        store, conv, prompt, background=background, run_id=run_id, sandbox=sandbox,
-        mode=mode, session_id=session_id, adapter_override=adapter_override,
-    )
-    return RelayOutcome(
-        conversation=conv, turn=turn, diff_stat=conv.diff_stat, diff_excerpt=conv.diff_excerpt, verdict=conv.verdict,
-    )
 
 
 def ask_peer(
@@ -81,7 +49,6 @@ def ask_peer(
         prompt += f"\n\nRepository files supplied by the host:\n{context}"
 
     conv_id = f"conv_{uuid.uuid4().hex[:8]}"
-    run_id = f"ask_{conv_id}"
 
     store.init_workspace()
 
@@ -96,15 +63,11 @@ def ask_peer(
         effort=effort if effort is not None else cfg.effort,
         model=model if model is not None else cfg.model,
         timeout_sec=timeout_sec if timeout_sec is not None else cfg.timeout_sec,
-        run_id=run_id,
         original_prompt=prompt,
         created_at=now,
         updated_at=now,
     )
-    return _run_conversation(
-        store, conv, prompt, background=background, run_id=run_id,
-        sandbox="read-only", mode="ask", adapter_override=adapter_override,
-    )
+    return run_conversation(store, conv, prompt, background=background, adapter_override=adapter_override)
 
 
 def dispatch_peer(
@@ -157,7 +120,6 @@ def dispatch_peer(
         accept_cmd = None
 
     conv_id = f"wrk_{uuid.uuid4().hex[:8]}"
-    run_id = f"dispatch_{conv_id}"
     read_dirs = []
     if extra_read_dirs:
         if harness_name != "claude":
@@ -182,7 +144,6 @@ def dispatch_peer(
         effort=effort if effort is not None else cfg.effort,
         model=model if model is not None else cfg.model,
         timeout_sec=timeout_sec if timeout_sec is not None else cfg.timeout_sec,
-        run_id=run_id,
         original_prompt=prompt,
         allow_unsandboxed_write=bool(allow_unsandboxed_write),
         created_at=now,
@@ -190,10 +151,7 @@ def dispatch_peer(
     )
     if use_worktree and not background:
         prepare_dispatch_worktree(store, conv)
-    return _run_conversation(
-        store, conv, prompt, background=background, run_id=run_id,
-        sandbox=sandbox_for(conv), mode="dispatch", adapter_override=adapter_override,
-    )
+    return run_conversation(store, conv, prompt, background=background, adapter_override=adapter_override)
 
 
 def _check_worktree_retry(
@@ -300,11 +258,7 @@ def retry_peer(
     )
     if conv.timeout_sec is None:
         conv.timeout_sec = run_defaults(load_settings(store.repo_root), conv.mode, conv.harness).timeout_sec
-    return _run_conversation(
-        store, conv, prompt, background=background, run_id=f"{conv.mode}_{new_id}",
-        sandbox=sandbox_for(conv),
-        mode=conv.mode, adapter_override=adapter_override,
-    )
+    return run_conversation(store, conv, prompt, background=background, adapter_override=adapter_override)
 
 
 def _check_continuation(store: TrioStore, conv: ConversationRecord) -> list[str]:
@@ -355,7 +309,6 @@ def reply_peer(
     if not conv.resumable:
         raise RuntimeError(f"Conversation {conv_id} is no longer resumable.")
 
-    sandbox = sandbox_for(conv)
     if effort is not None:
         conv.effort = effort
     if model is not None:
@@ -365,11 +318,8 @@ def reply_peer(
         conv.timeout_sec = timeout_sec
     if conv.timeout_sec is None:
         conv.timeout_sec = run_defaults(load_settings(store.repo_root), conv.mode, conv.harness).timeout_sec
-    run_id = f"reply_{conv_id}_t{conv.turn_count + 1}"
-
-    return _run_conversation(
-        store, conv, message, background=background, run_id=run_id, sandbox=sandbox,
-        mode="reply", session_id=conv.remote_session_id, adapter_override=adapter_override,
+    return run_conversation(
+        store, conv, message, background=background, session_id=conv.remote_session_id, adapter_override=adapter_override,
     )
 
 
@@ -388,7 +338,4 @@ def review_diff(
         store.write_response(conv)
         store.save_conversation(conv)
         return RelayOutcome(conversation=conv, verdict=conv.verdict)
-    return _run_conversation(
-        store, conv, prompt, background=background, run_id=f"review_{conv.conv_id}",
-        sandbox="read-only", mode="review", adapter_override=adapter_override,
-    )
+    return run_conversation(store, conv, prompt, background=background, adapter_override=adapter_override)
