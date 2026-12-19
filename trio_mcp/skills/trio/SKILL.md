@@ -18,4 +18,5 @@ trio result ID1 ID2
 - Peers are `claude`, `codex`, `gemini` and `agy-claude`. For Antigravity consultations, supply files with `--file`. Omit `--target` to review the current diff.
 - Use one background listener per job when the host supports completion notices (`trio wait ID --compact` in Claude Code Bash with `run_in_background=true`). Otherwise check results together when needed. Never loop on status, sleep between checks or wait in a foreground shell.
 - With MCP, set `to` on `trio_ask` or `trio_dispatch`. Use `task="review"` for diffs. `trio_status(conv_id=[...])` returns a snapshot. On `running`, keep the ID. On `busy`, defer the operation. Avoid duplicate submissions.
-- Read truncated answers with `trio result ID --response-only`. Inspect warnings, checks and `trio diff ID` before applying authorized changes with `trio apply ID`.
+- Start with the preview. If needed, search `response_path` or read relevant sections. Request the full text of one ID only when necessary (`--response-only` or MCP `response_only=true`).
+- Inspect warnings, checks and `trio diff ID` before applying authorized changes with `trio apply ID`.

@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 import sqlite3
+import stat
 import sys
 from pathlib import Path
 
@@ -109,6 +110,21 @@ def read_results(
     return [results[cid] for cid in ids]
 
 
+def _matches_response(path: Path, text: str) -> bool:
+    """A failed follow-up write can leave the previous turn's Markdown in place."""
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return False
+        chunk = 64 * 1024
+        with path.open(encoding="utf-8", newline="") as file:
+            for start in range(0, len(text), chunk):
+                if file.read(chunk) != text[start:start + chunk]:
+                    return False
+            return not file.read(1)
+    except (OSError, UnicodeError):
+        return False
+
+
 def conversation_result(
     store: TrioStore, conv: ConversationRecord, *, full: bool = False, row: bool = False, batch: bool = False,
 ) -> dict:
@@ -149,9 +165,6 @@ def conversation_result(
         data["warnings"] = conv.warnings if full else compact_warnings(conv.warnings)
     if full:
         data["summary"] = summary[:600]
-        path = store.response_path(conv.conv_id)
-        if use_response or not path.exists():
-            data["response_path"] = str(path)
         for key in (
             "peer", "role", "harness", "mode", "model", "effort", "timeout_sec", "design_doc",
             "cwd", "worktree_path", "branch_name", "turn_count", "last_response", "diff_stat",
@@ -171,9 +184,6 @@ def conversation_result(
         if len(text) > limit:
             preview = summary if conv.error_code == ACCEPTANCE_FAILED else text
             data.update(summary=preview[:300], truncated=True, response_chars=len(text))
-            path = store.response_path(conv.conv_id)
-            if not batch and use_response and path.is_file():
-                data["response_path"] = str(path)
         else:
             data["summary"] = summary
         if not batch and conv.mode == "dispatch" and not conv.changed_paths and conv.diff_stat:
@@ -181,6 +191,10 @@ def conversation_result(
             if len(conv.diff_stat) > 2400:
                 data["truncated"] = True
 
+    if full or "response_chars" in data:
+        path = store.response_path(conv.conv_id)
+        if (running and not path.exists()) or (use_response and _matches_response(path, text)):
+            data["response_path"] = str(path)
     if full or conv.mode == "dispatch":
         add_changed_paths(data, conv.changed_paths, len(conv.changed_paths))
     if (

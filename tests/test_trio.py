@@ -1913,16 +1913,40 @@ def test_agent_cli_round_trip_keeps_work_in_background(store, detached_worker, m
 
 def test_batch_previews_keep_long_answers_available_on_demand(store, monkeypatch):
     monkeypatch.chdir(store.repo_root)
-    text = "Topic. " * 400
+    text = "结果\r\n" * 150 + "。"
     conv = relay.ask_peer(store, prompt="Explain", adapter_override=FakeAdapter(response=text)).conversation
+    short = relay.ask_peer(store, prompt="Brief", adapter_override=FakeAdapter(response="x" * 600)).conversation
     waiting = save_running(store, "wrk_pending")
-    ids = [conv.conv_id, waiting.conv_id]
-    item, pending = mcp_call("trio_status", conv_id=ids)["results"]
+    ids = [conv.conv_id, short.conv_id, waiting.conv_id]
+    batch = mcp_call("trio_status", conv_id=ids)
+    assert json.loads(CliRunner().invoke(cli.app, ["result", *ids]).stdout) == batch
+    item, brief, pending = batch["results"]
     assert item == {"conv_id": ids[0], "status": "done", "truncated": True,
-                    "summary": text[:300], "response_chars": len(text)}
+                    "summary": text[:300], "response_chars": 601,
+                    "response_path": str(store.response_path(ids[0]))}
+    assert Path(item["response_path"]).read_bytes() == text.encode("utf-8")
+    assert brief == {"conv_id": ids[1], "status": "done", "summary": "x" * 600}
     assert pending == {"conv_id": waiting.conv_id, "status": "running"}
     assert mcp_call("trio_status", conv_id=ids, response_only=True)["results"][0]["last_response"] == text
     assert mcp_call("trio_status", conv_id=ids[0])["summary"] == text.strip()
+
+
+def test_unavailable_or_stale_markdown_keeps_preview_and_sqlite_answer(store, monkeypatch):
+    monkeypatch.chdir(store.repo_root)
+    text = "x" * 70_000 + "A"
+    conv = relay.ask_peer(store, prompt="Explain", adapter_override=FakeAdapter(response=text)).conversation
+    path = store.response_path(conv.conv_id)
+    ids = [conv.conv_id, save_running(store, "wrk_pending").conv_id]
+    for stale in (text[:-1] + "B", text + "extra", None):
+        if stale is None:
+            path.unlink()
+        else:
+            path.write_text(stale, encoding="utf-8")
+        single = mcp_call("trio_status", conv_id=conv.conv_id)
+        assert single == mcp_call("trio_status", conv_id=ids)["results"][0]
+        assert "response_path" not in single and single["summary"] == text[:300]
+        assert "response_path" not in mcp_call("trio_status", conv_id=conv.conv_id, full=True)
+        assert mcp_call("trio_status", conv_id=conv.conv_id, response_only=True)["last_response"] == text
 
 
 def test_peer_names_and_personal_preferences_stay_out_of_prompts(store, isolated_home, detached_worker, monkeypatch):

@@ -367,9 +367,9 @@ def review(
 def result(
     ids: list[str] = typer.Argument(..., help="One or more conversation IDs, in output order."),
     repo: Path = _REPO,
-    response_only: bool = typer.Option(False, "--response-only", help="Return unabridged answers without diagnostics."),
+    response_only: bool = typer.Option(False, "--response-only", help="Include the entire answer for every ID."),
 ) -> None:
-    """Read compact JSON now. Running jobs are reported without waiting."""
+    """Read compact JSON now. For long answers, search response_path or read excerpts."""
     rows = read_results(TrioStore(repo, read_only=True, nonblocking=True), ids, response_only=response_only)
     _emit(rows[0] if len(rows) == 1 else {"results": rows})
     if any(row.get("error_code") == "not_found" for row in rows):

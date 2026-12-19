@@ -117,7 +117,7 @@ trio_apply(conv_id="wrk_ab12cd34", include_ignored=["results/**"])
 - **指定仓库**。`repo_path="."` 时依次查找宿主工作区唯一的 Git 根目录、`TRIO_DEFAULT_REPO`、服务端当前目录所属的 Git 根目录。多个仓库需要显式指定路径。显式传入路径或出错时，精简结果会包含 `repo`。
 - **后台任务**。MCP 提交任务后不会等待它完成，也不会把等待时间当作进度上报。本地 Git 操作、文件读取和补丁应用仍需时间，宿主也可能显示自己的计时器。
 - **取回结果**。`trio_status` 每次只读取当前状态。传入编号列表会按顺序返回 `results`。点名派发的任务会在列表和详情里显示 `peer`。运行中的任务可用 `full=True` 查看 `cancel_cmd`。遇到 `error_code="busy"` 时，稍后按编号查询或查看最近任务，避免自动重复提交。
-- **读取长回复**。单项回复超过 4,000 字符（设计任务为 6,000）时，返回前 300 字符和可用的 Markdown 文件路径。CLI 和 MCP 批量查询时，超过 600 字符的回复只展示前 300 字符。用 `response_only=True` 读取完整回复，用 `full=True` 查看 diff 和诊断信息。
+- **读取长回复**。单项回复超过 4,000 字符（设计任务为 6,000）或批量查询中某条回复超过 600 字符时，CLI 和 MCP 会返回前 300 字符和总长度 `response_chars`。若 Markdown 副本与回复一致，还会附上 `response_path`，可搜索文件或只读相关段落。确需全文时，对单个编号使用 `response_only=True`。`full=True` 会同时返回全文和诊断信息。
 - **隔离快照与验收**。派发默认基于当前工作区已跟踪改动和预算内的未忽略文件创建独立 worktree（快照预算默认 200 MB，跳过文件会提示）。若设 `worktree=False` 原地运行且已有其他任务也在同一仓库原地运行，会发出并发警告。验收命令直接在 worker 目录执行，优先使用原仓库的 `.venv` 或 `venv`。验收失败时返回 `acceptance_failed` 和警告，并保留 worker 的状态与补丁。
 - **安全重试**。省略 `trio_reply` 的消息时，符合条件的失败、超时或空回复任务会在新会话中重跑原始提示。使用 worktree 的任务要求已记录的 diff 和当前 worktree 均无改动。原地任务仅在遇到 `host_limit` 且确认本轮未改动任何文件时可重试。
 
@@ -167,7 +167,7 @@ timeout_sec = 1800
 
 ## CLI
 
-用 `trio status` 找回最近的任务编号，`trio result ID --response-only` 读取完整回复，`trio cancel ID` 停止运行中的任务。完整回复存入 SQLite，并另存为 Markdown。
+用 `trio status` 找回最近的任务编号，`trio result ID...` 查询回复，`trio cancel ID` 停止运行中的任务。Markdown 副本不可用时，可用 `trio result ID --response-only` 从 SQLite 取回全文。
 
 用 `trio review --file PATH --baseline-dir PATH` 与基线目录中的文件对比，用 `trio diff ID` 查看 worktree 的改动。需要覆盖内容不同的 Git 忽略文件时，可运行 `trio apply ID --include-ignored GLOB --overwrite-ignored`。仅在明确需要阻塞等待时使用 `trio wait ID`，加 `--compact` 输出精简结果，加 `--json` 输出完整记录。
 

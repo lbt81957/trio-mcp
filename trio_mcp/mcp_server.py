@@ -224,7 +224,7 @@ def trio_status(
     *,
     ctx: Context | None = None,
 ) -> dict:
-    """Read one snapshot for an ID or list. Omit for recent runs and roles. Use full for details or response_only for answers. Avoid polling."""
+    """Check one ID or a list. Omit for recent runs and roles. Avoid polling. Search response_path or read excerpts first. Both response_only and full return entire answers. Use full for diagnostics."""
     if full and response_only:
         raise ValueError("full and response_only are mutually exclusive.")
     if response_only and conv_id is None:

@@ -117,7 +117,7 @@ trio_apply(conv_id="wrk_ab12cd34", include_ignored=["results/**"])
 - **Choose a repository.** With `repo_path="."`, Trio uses the host's single Git root, then `TRIO_DEFAULT_REPO`, then the Git root of the server's working directory. Pass a path explicitly for multiple roots. Compact results include `repo` for explicit paths and errors.
 - **Background work.** MCP launches never wait for a worker to finish or report elapsed time as progress. Local Git operations, file reads and patch application can still take time. Hosts may display their own timers.
 - **Collect results.** `trio_status` reads the current state once. Pass a list of IDs for ordered `results`. Named jobs show `peer` in lists and details. For running jobs, `full=True` includes `cancel_cmd`. If you get `error_code="busy"`, check the ID or recent runs later. Avoid automatic resubmission.
-- **Read longer answers.** Single results over 4,000 characters (6,000 for design) include a 300-character preview and a Markdown path when available. Batch results in both CLI and MCP preview the first 300 characters of answers over 600 characters. Use `response_only=True` for unabridged answers or `full=True` for the diff and diagnostics.
+- **Read longer answers.** CLI and MCP show the first 300 characters and `response_chars` for answers over 4,000 characters (6,000 for design, 600 per answer in a batch). If the Markdown copy matches the answer, search `response_path` or read just the relevant sections. Request `response_only=True` for one ID only when you need the entire answer. `full=True` also includes the answer alongside diagnostics.
 - **Isolated snapshots and acceptance.** MCP dispatch starts from tracked edits and non-ignored untracked files within a 200 MB budget, warning on skipped files or concurrent in-place dispatches (`worktree=False`). `accept_cmd` runs directly in the worker directory with the original repository's `.venv` or `venv` on `PATH` when available. A failed check adds `acceptance_failed` and a warning while preserving the worker's status and patch.
 - **Safe retries.** Calling `trio_reply` without a message replays the original prompt in a fresh session after eligible failures, timeouts, or empty responses. Worktree retries require a verified clean diff and unchanged worktree. In-place dispatches are eligible after `host_limit` when Trio verifies nothing changed.
 
@@ -167,7 +167,7 @@ Use `trio gc --repo PATH` to preview broader cleanup, and add `--apply` to run i
 
 ## CLI
 
-Use `trio status` to recover recent IDs, `trio result ID --response-only` to read an unabridged answer and `trio cancel ID` to stop a running job. Trio stores full answers in SQLite and writes a Markdown copy.
+Use `trio status` to recover recent IDs, `trio result ID...` to check answers and `trio cancel ID` to stop a running job. If the Markdown copy is unavailable, `trio result ID --response-only` retrieves the entire answer from SQLite.
 
 Use `trio review --file PATH --baseline-dir PATH` to compare files against a baseline and `trio diff ID` to inspect a worktree. Use `trio apply ID --include-ignored GLOB --overwrite-ignored` when differing ignored destination files should be replaced. For an explicit blocking wait, `trio wait ID` prints human-readable output, `--compact` gives a short result and `--json` shows the full record.
 
